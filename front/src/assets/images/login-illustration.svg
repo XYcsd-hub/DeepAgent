@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 320" width="420" height="320" role="img" aria-label="智能客服工作台插画">
+  <defs>
+    <linearGradient id="illusWindow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06" />
+    </linearGradient>
+    <linearGradient id="illusBubble" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8fa7ff" />
+      <stop offset="100%" stop-color="#4f6ef7" />
+    </linearGradient>
+  </defs>
+  <rect x="18" y="26" width="384" height="252" rx="18" fill="url(#illusWindow)" stroke="#ffffff" stroke-opacity="0.28" />
+  <rect x="18" y="26" width="384" height="34" rx="18" fill="#ffffff" fill-opacity="0.12" />
+  <circle cx="40" cy="43" r="5" fill="#ff8a8a" />
+  <circle cx="58" cy="43" r="5" fill="#ffd166" />
+  <circle cx="76" cy="43" r="5" fill="#7ee0b8" />
+  <rect x="36" y="78" width="96" height="182" rx="10" fill="#ffffff" fill-opacity="0.10" />
+  <rect x="48" y="94" width="66" height="8" rx="4" fill="#ffffff" fill-opacity="0.55" />
+  <rect x="48" y="112" width="52" height="7" rx="3.5" fill="#ffffff" fill-opacity="0.30" />
+  <rect x="48" y="132" width="60" height="7" rx="3.5" fill="#ffffff" fill-opacity="0.30" />
+  <rect x="48" y="152" width="46" height="7" rx="3.5" fill="#ffffff" fill-opacity="0.30" />
+  <rect x="48" y="172" width="58" height="7" rx="3.5" fill="#ffffff" fill-opacity="0.30" />
+  <rect x="148" y="84" width="140" height="44" rx="14" fill="#ffffff" fill-opacity="0.16" />
+  <rect x="162" y="98" width="96" height="7" rx="3.5" fill="#ffffff" fill-opacity="0.55" />
+  <rect x="162" y="110" width="62" height="6" rx="3" fill="#ffffff" fill-opacity="0.35" />
+  <rect x="214" y="146" width="168" height="62" rx="14" fill="url(#illusBubble)" />
+  <circle cx="240" cy="163" r="4" fill="#ffffff" />
+  <circle cx="254" cy="163" r="4" fill="#ffffff" opacity="0.8" />
+  <circle cx="268" cy="163" r="4" fill="#ffffff" opacity="0.6" />
+  <rect x="228" y="178" width="112" height="7" rx="3.5" fill="#ffffff" fill-opacity="0.85" />
+  <rect x="228" y="191" width="78" height="6" rx="3" fill="#ffffff" fill-opacity="0.6" />
+  <rect x="148" y="222" width="234" height="14" rx="7" fill="#ffffff" fill-opacity="0.16" />
+  <circle cx="368" cy="229" r="12" fill="#ffd166" />
+  <path d="M363 229l4 4 7-8" stroke="#5b4a12" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

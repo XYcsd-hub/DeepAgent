@@ -1,0 +1,320 @@
+"""任务调度与并发控制：信号量限流、超时控制、取消与状态快照。
+
+* 使用 ``asyncio.Semaphore`` 限制并发度（默认取 settings.max_concurrent_tasks）；
+* 每个任务记录 pending/running/succeeded/failed/cancelled 状态与耗时；
+* 超时由 ``asyncio.wait_for`` 控制，取消支持跨线程安全触发；
+* 状态变化发布 task.started / task.completed / task.failed 事件并写入 metrics。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, TypeVar
+
+from app.core.config import settings
+from app.core.constants import EventType, TaskStatus
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+_MAX_RECORDS = 200
+
+
+def _utcnow_iso() -> str:
+    """当前 UTC ISO 时间。"""
+    return datetime.now(timezone.utc).isoformat()
+
+
+class TaskScheduler:
+    """并发任务调度器（进程内单例）。"""
+
+    def __init__(self, max_concurrency: int | None = None) -> None:
+        configured = int(getattr(settings, "max_concurrent_tasks", 5) or 5)
+        self._max_concurrency = max(1, int(max_concurrency or configured))
+        self._lock = threading.RLock()
+        # 事件循环 -> 信号量（兼容多个事件循环，例如测试）
+        self._semaphores: dict[int, asyncio.Semaphore] = {}
+        self._records: dict[str, dict[str, Any]] = {}
+        self._tasks: dict[str, "asyncio.Task[Any]"] = {}
+        self._loops: dict[str, asyncio.AbstractEventLoop] = {}
+
+    # ------------------------------------------------------------------ 属性
+    @property
+    def max_concurrency(self) -> int:
+        """最大并发数。"""
+        with self._lock:
+            return self._max_concurrency
+
+    @max_concurrency.setter
+    def max_concurrency(self, value: int) -> None:
+        """调整最大并发数（对已创建的信号量生效需在下个事件循环）。"""
+        with self._lock:
+            self._max_concurrency = max(1, int(value or 1))
+            self._semaphores.clear()
+
+    # ------------------------------------------------------------------ 执行
+    async def run(
+        self, task_no: str, coro_factory: Callable[[], Awaitable[T]]
+    ) -> T:
+        """在并发限制内执行协程工厂，返回协程结果（异常原样抛出）。"""
+        task_no = str(task_no or uuid.uuid4().hex)
+        timeout = max(1, int(getattr(settings, "task_timeout_seconds", 300) or 300))
+        semaphore = self._get_semaphore()
+        pending_started = time.perf_counter()
+
+        with self._lock:
+            record = self._records.setdefault(task_no, {})
+            record.update(
+                {
+                    "task_no": task_no,
+                    "status": TaskStatus.PENDING,
+                    "created_at": record.get("created_at") or _utcnow_iso(),
+                    "started_at": None,
+                    "finished_at": None,
+                    "duration_ms": 0.0,
+                    "queue_ms": 0.0,
+                    "error": None,
+                    "timeout": timeout,
+                }
+            )
+
+        try:
+            await semaphore.acquire()
+        except asyncio.CancelledError:
+            self._finish(task_no, TaskStatus.CANCELLED, "任务在排队时被取消", 0.0)
+            raise
+
+        queue_ms = (time.perf_counter() - pending_started) * 1000
+        started = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        current = asyncio.current_task()
+
+        with self._lock:
+            record = self._records.setdefault(task_no, {})
+            record.update(
+                {
+                    "status": TaskStatus.RUNNING,
+                    "started_at": _utcnow_iso(),
+                    "queue_ms": round(queue_ms, 2),
+                }
+            )
+            if current is not None:
+                self._tasks[task_no] = current
+            self._loops[task_no] = loop
+
+        self._publish(
+            EventType.TASK_STARTED,
+            {"task_no": task_no, "timeout": timeout, "queue_ms": round(queue_ms, 2)},
+            task_no,
+        )
+
+        status = TaskStatus.FAILED
+        error: str | None = None
+        try:
+            result = await asyncio.wait_for(coro_factory(), timeout=timeout)
+            status = TaskStatus.SUCCEEDED
+            return result
+        except asyncio.CancelledError:
+            status = TaskStatus.CANCELLED
+            error = "任务已取消"
+            raise
+        except asyncio.TimeoutError:
+            status = TaskStatus.FAILED
+            error = f"任务执行超时（>{timeout}s）"
+            raise
+        except Exception as exc:
+            status = TaskStatus.FAILED
+            error = str(exc) or type(exc).__name__
+            raise
+        finally:
+            duration = (time.perf_counter() - started) * 1000
+            self._finish(task_no, status, error, duration)
+            semaphore.release()
+
+    async def run_coro(self, task_no: str, coro: Awaitable[T]) -> T:
+        """直接执行已创建的协程（便捷方法）。"""
+        return await self.run(task_no, lambda: coro)
+
+    # ------------------------------------------------------------------ 取消
+    def cancel(self, task_no: str) -> bool:
+        """取消任务；返回是否成功发出取消请求。"""
+        task_no = str(task_no or "")
+        with self._lock:
+            record = self._records.get(task_no)
+            task = self._tasks.get(task_no)
+            loop = self._loops.get(task_no)
+            if record is None:
+                return False
+            if task is None or task.done():
+                if record.get("status") == TaskStatus.PENDING:
+                    record["status"] = TaskStatus.CANCELLED
+                    record["finished_at"] = _utcnow_iso()
+                    record["error"] = "任务在排队时被取消"
+                    return True
+                return False
+        try:
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
+            else:  # pragma: no cover - 无事件循环时直接取消
+                task.cancel()
+            return True
+        except Exception as exc:  # pragma: no cover
+            logger.warning("取消任务失败(%s): %s", task_no, exc)
+            return False
+
+    # ------------------------------------------------------------------ 查询
+    def is_running(self, task_no: str) -> bool:
+        """任务是否正在运行。"""
+        with self._lock:
+            record = self._records.get(str(task_no or ""))
+            return bool(record and record.get("status") == TaskStatus.RUNNING)
+
+    def get(self, task_no: str) -> dict[str, Any] | None:
+        """获取单个任务状态。"""
+        with self._lock:
+            record = self._records.get(str(task_no or ""))
+            return dict(record) if record else None
+
+    def snapshot(self) -> dict[str, Any]:
+        """任务状态快照。
+
+        返回：``{"running": int, "pending": int, "max_concurrency": int, "tasks": [...]}``
+        """
+        with self._lock:
+            records = [dict(item) for item in self._records.values()]
+            max_concurrency = self._max_concurrency
+        running = sum(
+            1 for item in records if item.get("status") == TaskStatus.RUNNING
+        )
+        pending = sum(
+            1 for item in records if item.get("status") == TaskStatus.PENDING
+        )
+        records.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+        return {
+            "running": running,
+            "pending": pending,
+            "max_concurrency": max_concurrency,
+            "available_slots": max(0, max_concurrency - running),
+            "total": len(records),
+            "tasks": records[:50],
+        }
+
+    def stats(self) -> dict[str, Any]:
+        """按状态统计任务数量与平均耗时。"""
+        with self._lock:
+            records = [dict(item) for item in self._records.values()]
+        by_status: dict[str, int] = {}
+        durations: list[float] = []
+        for item in records:
+            key = str(item.get("status") or "unknown")
+            by_status[key] = by_status.get(key, 0) + 1
+            if item.get("status") in TaskStatus.TERMINAL:
+                durations.append(float(item.get("duration_ms") or 0))
+        return {
+            "total": len(records),
+            "by_status": by_status,
+            "avg_duration_ms": round(sum(durations) / len(durations), 2)
+            if durations
+            else 0.0,
+            "max_concurrency": self.max_concurrency,
+        }
+
+    def clear(self) -> None:
+        """清空任务记录（测试隔离用）。"""
+        with self._lock:
+            self._records.clear()
+            self._tasks.clear()
+            self._loops.clear()
+
+    # ------------------------------------------------------------------ 内部
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """获取当前事件循环对应的信号量。"""
+        loop = asyncio.get_running_loop()
+        key = id(loop)
+        with self._lock:
+            semaphore = self._semaphores.get(key)
+            if semaphore is None:
+                semaphore = asyncio.Semaphore(self._max_concurrency)
+                self._semaphores[key] = semaphore
+            return semaphore
+
+    def _finish(
+        self, task_no: str, status: str, error: str | None, duration_ms: float
+    ) -> None:
+        """收尾：更新记录、清理引用、记录指标并发布事件。"""
+        with self._lock:
+            record = self._records.get(task_no)
+            if record is not None:
+                record.update(
+                    {
+                        "status": status,
+                        "finished_at": _utcnow_iso(),
+                        "duration_ms": round(float(duration_ms or 0), 2),
+                        "error": error,
+                    }
+                )
+            self._tasks.pop(task_no, None)
+            self._loops.pop(task_no, None)
+            self._trim_records()
+
+        try:
+            from app.monitor.metrics import metrics
+
+            metrics.record_task(status, duration_ms)
+        except Exception:  # pragma: no cover
+            pass
+
+        event_type = (
+            EventType.TASK_COMPLETED
+            if status == TaskStatus.SUCCEEDED
+            else EventType.TASK_FAILED
+        )
+        self._publish(
+            event_type,
+            {
+                "task_no": task_no,
+                "status": status,
+                "duration_ms": round(float(duration_ms or 0), 2),
+                "error": error,
+            },
+            task_no,
+        )
+
+    def _trim_records(self) -> None:
+        """限制历史任务记录数量，避免内存增长。"""
+        if len(self._records) <= _MAX_RECORDS:
+            return
+        finished = [
+            (key, value)
+            for key, value in self._records.items()
+            if value.get("status") in TaskStatus.TERMINAL
+        ]
+        finished.sort(key=lambda item: str(item[1].get("finished_at") or ""))
+        for key, _ in finished[: max(0, len(self._records) - _MAX_RECORDS)]:
+            self._records.pop(key, None)
+
+    @staticmethod
+    def _publish(event_type: str, payload: dict[str, Any], task_no: str) -> None:
+        """发布任务事件（失败仅告警）。"""
+        try:
+            from app.harness.event_manager.event_manager import event_manager
+
+            event_manager.publish(
+                event_type,
+                payload,
+                source="task_scheduler",
+                correlation_id=task_no,
+                session_id=payload.get("session_id"),
+            )
+        except Exception as exc:  # pragma: no cover
+            logger.warning("任务事件发布失败(%s): %s", event_type, exc)
+
+
+# 全局单例：其它模块直接 ``from app.harness.runtime.task_scheduler import task_scheduler``
+task_scheduler = TaskScheduler()

@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 环境配置
+.env
+.env.local
+!.env.example
+
+# 运行时数据
+logs/
+data/app.db
+data/test_app.db
+data/test_knowledge/
+data/state/
+data/uploads/
+data/knowledge/documents.json
+data/knowledge/uploads/
+data/qa_benchmark_knowledge/
+data/qa_*.json
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# 系统
+.DS_Store
+Thumbs.db
