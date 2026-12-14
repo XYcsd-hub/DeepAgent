@@ -75,7 +75,7 @@ function typeLabel(type) {
 
 function statusCategory(item) {
   const type = item.type || item.category
-  if (['order', 'ticket', 'refund', 'complaint', 'logistics'].includes(type)) return type
+  if (['order', 'ticket', 'refund', 'complaint', 'logistics', 'conversation'].includes(type)) return type
   return 'ticket'
 }
 
@@ -141,7 +141,7 @@ function flattenHistory(raw) {
     list.push({
       id: `conversation-${item.id}`,
       type: 'conversation',
-      title: item.title || `会话 ${item.session_id || `#${item.id}`}`,
+      title: item.title || '新会话',
       status: item.status,
       description: `会话 ${item.session_id || item.id}`,
       created_at: item.created_at

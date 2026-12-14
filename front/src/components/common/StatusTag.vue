@@ -20,7 +20,7 @@ import { resolveStatus } from '@/utils/constants'
 const props = defineProps({
   /** 状态值 */
   status: { type: [String, Number], default: '' },
-  /** 分类：order/ticket/priority/refund/task/approval/logistics/complaint/severity/member/role/agent/risk */
+  /** 分类：order/ticket/priority/refund/task/approval/logistics/complaint/conversation/severity/member/role/agent/risk */
   category: { type: String, default: 'ticket' },
   size: { type: String, default: 'small' },
   effect: { type: String, default: 'light' },

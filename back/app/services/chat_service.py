@@ -115,6 +115,15 @@ def _resolve_chat_scope(
             raise ForbiddenError("无法校验会话归属")
         conversation = get_conversation(db, conversation_id)
         assert_conversation_access(user, conversation)
+    elif db is not None and request.session_id:
+        # 复用已存在的 session_id 时先做归属校验，避免接入他人会话。
+        existing = db.execute(
+            select(Conversation).where(Conversation.session_id == session_id)
+        ).scalar_one_or_none()
+        if existing is not None:
+            conversation = ConversationOut.model_validate(existing)
+            assert_conversation_access(user, conversation)
+            conversation_id = existing.id
 
     customer_id = request.customer_id
     if conversation is not None:
@@ -139,6 +148,95 @@ def _resolve_chat_scope(
 def prevalidate_chat_request(db: Any, request: ChatRequest, user: Any) -> None:
     """在建立 SSE 流之前校验会话/客户范围，保证越权返回标准 403。"""
     _resolve_chat_scope(db, request, user)
+
+
+_TITLE_MAX_CHARS = 40
+
+
+def _make_title(message: str | None, limit: int = _TITLE_MAX_CHARS) -> str:
+    """把首条用户消息压缩为会话标题：折叠空白并截断。"""
+    text = " ".join(str(message or "").split())
+    return text[: max(1, int(limit))]
+
+
+def _backfill_title(db: Any, conversation_id: int | None, message: str | None) -> None:
+    """会话标题为空时，用首条用户消息回填；失败不影响对话。"""
+    title = _make_title(message)
+    if db is None or conversation_id is None or not title:
+        return
+    try:
+        conversation = db.get(Conversation, conversation_id)
+        if conversation is None or (conversation.title or "").strip():
+            return
+        conversation.title = title
+        db.commit()
+    except Exception as exc:  # pragma: no cover - 依赖环境
+        logger.warning("回填会话标题失败（已忽略）: %s", exc)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _ensure_conversation(
+    db: Any,
+    user: Any,
+    session_id: str,
+    conversation_id: int | None,
+    customer_id: int | None,
+    message: str | None = None,
+) -> tuple[str, int | None, int | None]:
+    """未指定会话时自动创建，保证用户/助手消息可落库。
+
+    仅在数据库可用且已登录时启用；创建失败不影响对话本身。
+    若 session_id 已被他人占用，会在此处抛出 ``ForbiddenError``。
+    新建或空标题会话会用首条用户消息作为标题。
+    """
+    if conversation_id is not None:
+        _backfill_title(db, conversation_id, message)
+        return session_id, conversation_id, customer_id
+    if db is None:
+        return session_id, conversation_id, customer_id
+    if getattr(user, "id", None) is None:
+        return session_id, conversation_id, customer_id
+    try:
+        created = create_conversation(
+            db,
+            ConversationCreate(
+                session_id=session_id,
+                customer_id=customer_id,
+                title=_make_title(message) or None,
+            ),
+            user,
+        )
+        return (
+            created.session_id,
+            created.id,
+            customer_id if customer_id is not None else created.customer_id,
+        )
+    except ConflictError:
+        # 并发/重试导致 session_id 已存在：复用已有会话并校验归属。
+        existing = None
+        try:
+            existing = db.execute(
+                select(Conversation).where(
+                    Conversation.session_id == session_id
+                )
+            ).scalar_one_or_none()
+        except Exception as exc:  # pragma: no cover - 依赖环境
+            logger.warning("查询已存在会话失败: %s", exc)
+        if existing is None:
+            return session_id, None, customer_id
+        assert_conversation_access(user, ConversationOut.model_validate(existing))
+        _backfill_title(db, existing.id, message)
+        return (
+            existing.session_id,
+            existing.id,
+            customer_id if customer_id is not None else existing.customer_id,
+        )
+    except Exception as exc:  # pragma: no cover - 依赖环境
+        logger.warning("自动创建会话失败（不影响对话）: %s", exc)
+        return session_id, conversation_id, customer_id
 
 
 def _sender_type(role: str) -> str:
@@ -501,6 +599,10 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
                 raise ConflictError("相同请求正在处理中，请稍后重试")
             return {**cached, "idempotent_replay": True}
 
+    session_id, conversation_id, customer_id = _ensure_conversation(
+        db, user, session_id, conversation_id, customer_id, request.message
+    )
+
     persist_message(
         conversation_id,
         "user",
@@ -555,6 +657,8 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
         result["task_no"] = task_no
 
     result.setdefault("session_id", session_id)
+    if conversation_id is not None:
+        result["conversation_id"] = conversation_id
     result.setdefault("elapsed_ms", round((time.perf_counter() - started) * 1000, 2))
 
     persist_message(
@@ -647,6 +751,10 @@ async def stream_events(
             }
             return
 
+    session_id, conversation_id, customer_id = _ensure_conversation(
+        db, user, session_id, conversation_id, customer_id, request.message
+    )
+
     persist_message(
         conversation_id,
         "user",
@@ -703,6 +811,13 @@ async def stream_events(
             elif event_type == "done":
                 done_seen = True
                 done_answer = str(data.get("answer") or "")
+                if conversation_id is not None:
+                    data = {
+                        **data,
+                        "conversation_id": conversation_id,
+                        "session_id": session_id,
+                    }
+                    event["data"] = data
                 done_payload = data
             elif event_type == "error":
                 failed = True
@@ -746,7 +861,11 @@ async def stream_events(
     if not done_seen and not failed:
         yield {
             "type": "done",
-            "data": {"answer": "".join(answer_parts), "session_id": session_id},
+            "data": {
+                "answer": "".join(answer_parts),
+                "session_id": session_id,
+                "conversation_id": conversation_id,
+            },
             "timestamp": _iso_now(),
         }
 

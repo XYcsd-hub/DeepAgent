@@ -89,17 +89,14 @@ class Settings(BaseSettings):
     redis_health_check_interval: int = 30
 
     # ------------------------------------------------------------------ Milvus
-    milvus_uri: str | None = None
+    milvus_uri: str = "http://localhost:19530"
     milvus_host: str = "localhost"
     milvus_port: int = 19530
-    milvus_user: str = ""
-    milvus_password: str = ""
+    milvus_user: str = "root"
+    milvus_password: str = "299227529"
     milvus_database: str = "default"
     milvus_collection: str = "customer_service_knowledge"
     embedding_dim: int = 1024
-
-    # 兼容旧配置（Chroma 路径仅保留字段，不参与默认启动流程）
-    chroma_url: str | None = None
 
     # ------------------------------------------------------------------ LLM
     llm_provider: Literal["mock", "openai", "ollama", "auto"] = "mock"
@@ -132,6 +129,27 @@ class Settings(BaseSettings):
     max_concurrent_tasks: int = 5
     task_timeout_seconds: int = 300
     approval_ttl_seconds: int = 3600
+
+    # ------------------------------------------------------------------ 沙箱
+    sandbox_enabled: bool = True
+    sandbox_image: str = "python:3.12.16-bookworm"
+    sandbox_timeout_seconds: int = 10
+    sandbox_max_timeout_seconds: int = 30
+    sandbox_memory_mb: int = 256
+    sandbox_cpus: float = 0.5
+    sandbox_pids_limit: int = 64
+    sandbox_max_code_bytes: int = 65536
+    sandbox_max_output_bytes: int = 65536
+    sandbox_max_concurrency: int = 2
+    sandbox_network_enabled: bool = False
+    # 工作区（P1）
+    sandbox_workspace_enabled: bool = True
+    sandbox_workspace_image: str = "harness-sandbox:p1"
+    sandbox_workspace_dir: str = "data/sandboxes"
+    sandbox_workspace_ttl_days: int = 7
+    sandbox_workspace_max_bytes: int = 104857600
+    sandbox_workspace_max_file_bytes: int = 20971520
+    sandbox_workspace_max_files: int = 1000
 
     # ------------------------------------------------------------------ 邮件
     send_email: str | None = None

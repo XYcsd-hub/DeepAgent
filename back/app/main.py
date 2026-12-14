@@ -23,6 +23,7 @@ from app.core.middleware import register_middlewares
 from app.database.milvus.connection import close_milvus, milvus_health
 from app.database.postgres.connection import check_database, dispose_engine, init_db
 from app.database.redis.connection import close_redis, redis_health
+from app.harness.sandbox.sandbox_manager import sandbox_manager
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +48,18 @@ async def lifespan(app: FastAPI):
         "ok" if redis_ok else "unavailable",
         "ok" if milvus_ok else "unavailable",
     )
+    # 回收上次进程异常退出后遗留的沙箱容器（按 harness.sandbox 标签）
+    removed = sandbox_manager.cleanup_orphans()
+    if removed:
+        logger.info("启动时回收残留沙箱容器 %s 个", removed)
     logger.info("=" * 64)
     try:
         yield
     finally:
         logger.info("应用关闭，释放连接资源")
+        removed = sandbox_manager.cleanup_orphans()
+        if removed:
+            logger.info("关闭时回收残留沙箱容器 %s 个", removed)
         close_redis()
         close_milvus()
         dispose_engine()

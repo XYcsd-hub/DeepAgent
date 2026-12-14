@@ -29,6 +29,13 @@ export const TICKET_STATUS = {
   closed: { label: '已关闭', type: 'info' }
 }
 
+/** 会话状态 */
+export const CONVERSATION_STATUS = {
+  active: { label: '进行中', type: 'success' },
+  closed: { label: '已结束', type: 'info' },
+  ended: { label: '已结束', type: 'info' }
+}
+
 /** 工单优先级 */
 export const TICKET_PRIORITY = {
   low: { label: '低', type: 'info' },
@@ -158,6 +165,7 @@ export const STATUS_DICT = {
   approval: APPROVAL_STATUS,
   logistics: LOGISTICS_STATUS,
   complaint: COMPLAINT_STATUS,
+  conversation: CONVERSATION_STATUS,
   severity: COMPLAINT_SEVERITY,
   member: MEMBER_LEVEL,
   role: ROLE,

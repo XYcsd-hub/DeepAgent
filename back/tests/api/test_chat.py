@@ -9,6 +9,116 @@ from fastapi.testclient import TestClient
 from app.services import chat_service
 
 
+def test_complete_auto_creates_conversation(
+    client: TestClient, auth_headers: dict
+) -> None:
+    """未传 conversation_id 时，应自动建会话并落库用户/助手消息。"""
+    suffix = uuid.uuid4().hex[:8]
+    session_id = f"auto-complete-{suffix}"
+
+    response = client.post(
+        "/api/v1/chat/completions",
+        headers=auth_headers,
+        json={"message": "你好，帮我查一下订单", "session_id": session_id},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    conversation_id = data.get("conversation_id")
+    assert conversation_id, data
+
+    detail = client.get(
+        f"/api/v1/chat/conversations/{conversation_id}",
+        headers=auth_headers,
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["session_id"] == session_id
+    assert detail.json()["data"]["title"] == "你好，帮我查一下订单"
+
+    messages = client.get(
+        f"/api/v1/chat/conversations/{conversation_id}/messages",
+        headers=auth_headers,
+    )
+    assert messages.status_code == 200, messages.text
+    items = messages.json()["data"]
+    assert len(items) >= 2
+    assert items[0]["role"] == "user"
+    assert items[0]["content"] == "你好，帮我查一下订单"
+    assert any(item["role"] == "assistant" for item in items)
+
+
+def test_existing_conversation_without_title_gets_backfilled(
+    client: TestClient, auth_headers: dict
+) -> None:
+    """先建的空标题会话，在首条消息后应回填为问题文本。"""
+    suffix = uuid.uuid4().hex[:8]
+    created = client.post(
+        "/api/v1/chat/conversations",
+        headers=auth_headers,
+        json={"session_id": f"backfill-{suffix}"},
+    )
+    assert created.status_code == 200, created.text
+    conversation_id = created.json()["data"]["id"]
+
+    response = client.post(
+        "/api/v1/chat/completions",
+        headers=auth_headers,
+        json={
+            "message": "我的退款到账了吗",
+            "conversation_id": conversation_id,
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    detail = client.get(
+        f"/api/v1/chat/conversations/{conversation_id}",
+        headers=auth_headers,
+    )
+    assert detail.json()["data"]["title"] == "我的退款到账了吗"
+
+
+def test_make_title_collapses_whitespace_and_truncates() -> None:
+    from app.services.chat_service import _make_title
+
+    assert _make_title("  你好 \n 世界  ") == "你好 世界"
+    assert len(_make_title("x" * 200)) == 40
+    assert _make_title("") == ""
+
+
+def test_stream_done_includes_conversation_id(
+    client: TestClient, auth_headers: dict
+) -> None:
+    """流式对话的 done 事件应携带自动创建的 conversation_id。"""
+    import json
+
+    suffix = uuid.uuid4().hex[:8]
+    session_id = f"auto-stream-{suffix}"
+    events: list[dict] = []
+    with client.stream(
+        "POST",
+        "/api/v1/chat/stream",
+        headers=auth_headers,
+        json={"message": "你好", "session_id": session_id},
+    ) as response:
+        assert response.status_code == 200, response.read()
+        for line in response.iter_lines():
+            if line.startswith("data:"):
+                try:
+                    events.append(json.loads(line[5:].strip()))
+                except json.JSONDecodeError:
+                    continue
+
+    done = next(event for event in events if event.get("type") == "done")
+    conversation_id = (done.get("data") or {}).get("conversation_id")
+    assert conversation_id, done
+
+    messages = client.get(
+        f"/api/v1/chat/conversations/{conversation_id}/messages",
+        headers=auth_headers,
+    )
+    assert messages.status_code == 200, messages.text
+    assert len(messages.json()["data"]) >= 2
+
+
 def test_conversation_and_messages(client: TestClient, auth_headers: dict) -> None:
     suffix = uuid.uuid4().hex[:8]
     created = client.post(

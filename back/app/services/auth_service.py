@@ -35,11 +35,22 @@ from app.schemas.user import UserOut
 class AuthService:
     """账号认证服务。"""
 
+    #这里的 db 是一个变量，表示传入的数据库会话对象。
+    #Session：类型注解，表示 db 预期是一个 Session 对象
+    # Session是SQLAlchemy
+    # 提供的数据库会话对象类型。
+    # 它主要负责：
+    # - 执行数据库查询。
+    # - 新增数据库记录。
+    # - 修改数据库记录。
+    # - 删除数据库记录。
+    # - 管理数据库事务。
     def __init__(self, db: Session) -> None:
         """初始化认证服务。"""
         self.db = db
 
     # ------------------------------------------------------------------ 查询
+    # identity 是用户名或邮箱。
     def _find_by_identity(self, identity: str) -> User | None:
         """按用户名或邮箱（不区分大小写）查询用户。"""
         value = identity.strip()
@@ -47,14 +58,19 @@ class AuthService:
             select(User)
             .where(
                 or_(
+                    # or_表示两个条件之间使用 OR（或者）。
+                    # 只要其中一个条件成立，就符合查询要求。
                     func.lower(User.username) == value.lower(),
                     func.lower(User.email) == value.lower(),
                 )
             )
+            #限制最多查询一条用户记录
             .limit(1)
         )
         return self.db.execute(stmt).scalar_one_or_none()
 
+    # ------------------------------------------------------------------ 辅助
+    # role_code 是角色编码（角色的唯一标识），用于区分系统中的不同用户角色。
     def _role(self, role_code: str) -> Role:
         role = self.db.execute(
             select(Role).where(Role.role_code == role_code)
@@ -66,10 +82,12 @@ class AuthService:
         return role
 
     # ------------------------------------------------------------------ 注册
+    # payload 是注册请求数据，包含用户名、邮箱、密码和手机号。
     def register(self, payload: RegisterRequest) -> TokenResponse:
         """注册新账号。公开注册强制角色为 customer。"""
         username = payload.username.strip()
         email = payload.email.strip().lower()
+        #谁真就返回谁
         existing = self._find_by_identity(username) or self._find_by_identity(email)
         if existing is not None:
             if existing.username.lower() == username.lower():
@@ -99,6 +117,7 @@ class AuthService:
         return self._issue_tokens(user)
 
     # ------------------------------------------------------------------ 登录
+    # payload 是登录请求数据，包含用户名和密码。
     def login(self, payload: LoginRequest) -> TokenResponse:
         """用户名/邮箱 + 密码登录，成功后更新最后登录时间。"""
         user = self._find_by_identity(payload.username)
@@ -114,6 +133,7 @@ class AuthService:
         return self._issue_tokens(user)
 
     # ------------------------------------------------------------------ 刷新
+    # refresh_token 是刷新令牌。
     def refresh(self, refresh_token: str) -> TokenResponse:
         """校验 refresh token 并签发新的令牌对。"""
         try:
@@ -136,11 +156,13 @@ class AuthService:
         return self._issue_tokens(user)
 
     # ------------------------------------------------------------------ 登出
+    # 无状态 JWT 登出，无需任何参数。
     def logout(self) -> str:
         """无状态 JWT 登出（客户端丢弃令牌即可）。"""
         return "已退出登录"
 
     # ------------------------------------------------------------------ 内部
+    # user 是用户对象。
     def _issue_tokens(self, user: User) -> TokenResponse:
         """为用户签发 access/refresh token 并返回用户信息。"""
         role_codes = load_role_codes(self.db, user.id)

@@ -12,7 +12,11 @@ import logging
 import time
 from typing import Any
 
-from app.harness.tool_manager.tool_result import error_result, success_result
+from app.harness.tool_manager.tool_result import (
+    ToolResult,
+    error_result,
+    success_result,
+)
 from app.harness.tool_manager.tool_schema import ToolSpec
 
 logger = logging.getLogger(__name__)
@@ -56,6 +60,9 @@ class ToolExecutor:
                 data = _run_coroutine(func(**kwargs))
             else:
                 data = func(**kwargs)
+            if isinstance(data, ToolResult):
+                # 工具已自行构造标准结果（可携带失败状态与数据），原样透传。
+                return data
             duration = (time.perf_counter() - started) * 1000
             return success_result(tool_name, data, duration_ms=duration)
         except TypeError as exc:

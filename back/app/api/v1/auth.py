@@ -20,6 +20,7 @@ from app.services.user_service import UserService
 router = APIRouter(prefix="/auth", tags=["认证"])
 
 
+# 注册
 @router.post(
     "/register",
     response_model=ApiResponse[TokenResponse],
@@ -32,6 +33,7 @@ def register(payload: RegisterRequest, db: DbSession) -> dict:
     return ok(data)
 
 
+#登录
 @router.post("/login", response_model=ApiResponse[TokenResponse], summary="用户登录")
 def login(payload: LoginRequest, db: DbSession) -> dict:
     """使用用户名或邮箱登录，返回 access/refresh token 与用户信息。"""
@@ -39,6 +41,7 @@ def login(payload: LoginRequest, db: DbSession) -> dict:
     return ok(data)
 
 
+# 刷新令牌
 @router.post("/refresh", response_model=ApiResponse[TokenResponse], summary="刷新令牌")
 def refresh(payload: RefreshRequest, db: DbSession) -> dict:
     """校验 refresh token 并签发新的令牌对。"""
@@ -46,6 +49,7 @@ def refresh(payload: RefreshRequest, db: DbSession) -> dict:
     return ok(data)
 
 
+# 登出
 @router.post("/logout", response_model=ApiResponse[LogoutResponse], summary="退出登录")
 def logout(current_user: CurrentUser, db: DbSession) -> dict:
     """无状态 JWT 登出，客户端丢弃本地令牌即可。"""
@@ -53,12 +57,14 @@ def logout(current_user: CurrentUser, db: DbSession) -> dict:
     return ok(LogoutResponse(message=message))
 
 
+# 当前用户
 @router.get("/me", response_model=ApiResponse[UserOut], summary="当前登录用户")
 def me(current_user: CurrentUser) -> dict:
     """返回当前 Bearer Token 对应的用户信息。"""
     return ok(UserOut.from_user(current_user))
 
 
+# 更新当前用户资料
 @router.put("/me", response_model=ApiResponse[UserOut], summary="更新当前用户资料")
 def update_me(
     payload: SelfProfileUpdate, current_user: CurrentUser, db: DbSession

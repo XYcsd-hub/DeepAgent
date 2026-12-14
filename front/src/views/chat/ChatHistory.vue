@@ -30,7 +30,7 @@
           <span class="stat-card__icon"><el-icon><VideoPlay /></el-icon></span>
         </div>
         <div class="stat-card__value">{{ formatNumber(activeCount) }}</div>
-        <div class="stat-card__hint">status = active</div>
+        <div class="stat-card__hint">未关闭的会话</div>
       </div>
       <div class="stat-card stat-card--warning">
         <div class="stat-card__top">
@@ -38,7 +38,7 @@
           <span class="stat-card__icon"><el-icon><CircleCheck /></el-icon></span>
         </div>
         <div class="stat-card__value">{{ formatNumber(closedCount) }}</div>
-        <div class="stat-card__hint">status = closed / ended</div>
+        <div class="stat-card__hint">已关闭或结束的会话</div>
       </div>
       <div class="stat-card">
         <div class="stat-card__top">
@@ -63,7 +63,7 @@
     >
       <template #col-title="{ row }">
         <div class="chat-title">
-          <span class="chat-title__text">{{ row.title || '未命名会话' }}</span>
+          <span class="chat-title__text">{{ row.title || '新会话' }}</span>
           <el-tag size="small" type="info" round>{{ row.channel || 'web' }}</el-tag>
         </div>
       </template>

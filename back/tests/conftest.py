@@ -39,6 +39,7 @@ TEST_DATABASE_URL = _url.set(database=TEST_DB_NAME).render_as_string(
     hide_password=False
 )
 TEST_KNOWLEDGE_DIR = BACKEND_DIR / "data" / "test_knowledge"
+TEST_SANDBOX_DIR = BACKEND_DIR / "data" / "test_sandboxes"
 
 # 必须在导入 app 之前设置环境变量
 os.environ.update(
@@ -55,6 +56,7 @@ os.environ.update(
         "REDIS_DATABASE": "15",
         "TEST_REDIS_DATABASE": "15",
         "KNOWLEDGE_DIR": str(TEST_KNOWLEDGE_DIR),
+        "SANDBOX_WORKSPACE_DIR": str(TEST_SANDBOX_DIR),
     }
 )
 
@@ -107,6 +109,8 @@ def prepare_environment():
 
     shutil.rmtree(TEST_KNOWLEDGE_DIR, ignore_errors=True)
     TEST_KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(TEST_SANDBOX_DIR, ignore_errors=True)
+    TEST_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
 
     _create_database_if_missing()
     _reset_public_schema()

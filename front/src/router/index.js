@@ -27,7 +27,7 @@ const routes = [
         path: '',
         name: 'Register',
         component: () => import('@/views/auth/Register.vue'),
-        meta: { title: '注册账号', public: true }
+        meta: {title: '注册账号', public: true}
       }
     ]
   },

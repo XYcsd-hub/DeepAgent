@@ -9,7 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.postgres.base import Base, TimestampMixin
 
-
+# TimestampMixin 是 SQLAlchemy 中常见的一个混入类（Mixin），主要用于复用数据库表中的时间字段
 class User(Base, TimestampMixin):
     __tablename__ = "users"
     __table_args__ = (

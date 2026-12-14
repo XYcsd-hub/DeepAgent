@@ -1,53 +1,79 @@
 ---
-license: apache-2.0
-task_categories:
-  - text-classification
-language:
-  - zh
+license: Apache License 2.0
 tags:
-  - intent-classification
-  - customer-service
-  - nlu
-  - dialogue
-pretty_name: 中文客服意图分类样例集
-size_categories:
-  - n<1K
+- e-commerce
+- customer-service
+
+text:
+  conversational:
+    languages:
+    - zh
+    size_scale:
+    - 100-10k
+    type:
+    - task-qa
 ---
 
-# 中文客服意图分类样例集
+# 电商客服训练语料（合成）
 
-面向电商客服场景的中文意图分类数据，共 10 个意图类别、41 条人工标注样例。
+本数据集为**合成（AI 生成）**的电商客服对话语料，可用于训练客服机器人、意图识别、对话模型微调等。
 
-## 文件
+## 数据规模
+- 总条数：992 条
+- 字段：scene（场景）、user（用户说）、bot（客服回）、tone（语气）
 
-| 文件 | 说明 |
-| --- | --- |
-| `intent_classification.csv` | 主数据，字段 `id` / `text` / `intent` |
-| `labels.json` | 标签定义与说明 |
-
-## 意图类别
-
-查订单、退换货、改地址、查库存、问价格、投诉、产品咨询、催发货、账户问题、其他。
-
-## 用途
-
-- 客服工单自动分派
-- 意图识别模型微调与评测
-- 对话系统路由
-
-## 使用示例
-
-```python
-import pandas as pd
-
-df = pd.read_csv("intent_classification.csv")
-print(df["intent"].value_counts())
+## 格式示例
+```json
+{"scene": "支付方式", "user": "支持微信支付吗", "bot": "亲微信支付是支持的，可以直接在订单页面选择哦", "tone": "亲切"}
 ```
 
-## 说明
+## 字段说明
+| 字段 | 含义 | 示例 |
+|---|---|---|
+| scene | 对话场景 | 物流 / 退换 / 支付 |
+| user | 用户说的话 | 快递几天到 |
+| bot | 客服回复 | 亲一般48小时内发出 |
+| tone | 语气风格 | 亲切 / 安抚 |
 
-数据为人工编写，不包含真实用户信息。
+## 场景分布（Top 10）
+- 咨询: 276 条
+- 售后: 151 条
+- 产品咨询: 128 条
+- 价格: 101 条
+- 支付: 43 条
+- 促销: 33 条
+- 活动: 27 条
+- 商品咨询: 26 条
+- 物流: 26 条
+- 退换: 24 条
 
-## License
+## 语气分布
+- 亲切: 572 条
+- 专业: 126 条
+- 友好: 110 条
+- 安抚: 76 条
+- 热情: 36 条
+- 礼貌: 26 条
+- 耐心: 9 条
+- 亲切专业: 7 条
+- 解释: 5 条
+- 积极: 4 条
+- 支持: 3 条
+- 指导: 2 条
+- 亲切自然: 2 条
+- 关怀: 2 条
+- 专业且亲切: 2 条
+- 亲切,安抚: 1 条
+- 歉意: 1 条
+- 专业亲切: 1 条
+- 安慰: 1 条
+- 确认: 1 条
+- 保证: 1 条
+- 诚恳: 1 条
+- 亲切安抚: 1 条
+- 亲切耐心: 1 条
+- 推荐: 1 条
 
-Apache License 2.0
+## 平均长度
+- user 平均 10 字，bot 平均 31 字
+

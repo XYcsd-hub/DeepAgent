@@ -69,6 +69,17 @@ PERMISSION_DEFINITIONS: tuple[PermissionDefinition, ...] = (
     PermissionDefinition("chat:use", "使用智能客服", "chat", "use", "发起客服对话"),
     PermissionDefinition("memory:read", "查看记忆", "memory", "read", "查询会话与记忆"),
     PermissionDefinition("memory:write", "管理记忆", "memory", "write", "写入或清理记忆"),
+    # 沙箱
+    PermissionDefinition(
+        "sandbox:execute", "执行沙箱代码", "sandbox", "execute", "在隔离容器中执行 Python 代码"
+    ),
+    PermissionDefinition(
+        "sandbox:workspace",
+        "管理工作区文件",
+        "sandbox",
+        "workspace",
+        "读写会话沙箱工作区中的文件",
+    ),
 )
 
 _ALL_CODES: tuple[str, ...] = tuple(p.code for p in PERMISSION_DEFINITIONS)
@@ -102,6 +113,8 @@ DEFAULT_ROLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
         "chat:use",
         "memory:read",
         "memory:write",
+        "sandbox:execute",
+        "sandbox:workspace",
     ),
     "ticket_handler": (
         "customer:read",

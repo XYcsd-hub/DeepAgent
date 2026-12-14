@@ -173,6 +173,27 @@ def test_customer_chat_cannot_cross_customer_boundary(
     )
     assert forged_conversation.status_code == 403, forged_conversation.text
 
+    # 复用他人 session_id 也不应自动接入他人会话
+    forged_session = client.post(
+        "/api/v1/chat/completions",
+        headers=headers_a,
+        json={
+            "message": "你好",
+            "session_id": conversation_b.json()["data"]["session_id"],
+        },
+    )
+    assert forged_session.status_code == 403, forged_session.text
+
+    forged_stream_session = client.post(
+        "/api/v1/chat/stream",
+        headers=headers_a,
+        json={
+            "message": "你好",
+            "session_id": conversation_b.json()["data"]["session_id"],
+        },
+    )
+    assert forged_stream_session.status_code == 403, forged_stream_session.text
+
     # 使用自己的 customer_id 正常对话
     own = client.post(
         "/api/v1/chat/completions",

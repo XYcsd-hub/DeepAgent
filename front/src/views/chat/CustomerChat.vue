@@ -45,10 +45,15 @@
             :class="{ 'conversation--active': item.id === currentId }"
             @click="openConversation(item)"
           >
-            <div class="conversation__title">{{ item.title || item.conversation_no || `会话 #${item.id}` }}</div>
+            <div class="conversation__title">{{ item.title || '新会话' }}</div>
             <div class="conversation__meta">
               <span>{{ formatRelativeTime(item.last_message_at || item.updated_at) }}</span>
-              <span class="conversation__status">{{ item.status || 'active' }}</span>
+              <span
+                class="conversation__status"
+                :class="{ 'conversation__status--closed': (item.status || 'active') !== 'active' }"
+              >
+                {{ conversationStatusLabel(item.status) }}
+              </span>
             </div>
           </button>
 
@@ -148,6 +153,11 @@ const messages = computed(() => store.messages)
 const currentId = computed(() => store.currentId)
 const currentNo = computed(() => store.currentNo)
 const currentConversation = computed(() => store.currentConversation)
+
+/** 会话状态中文标签：active=进行中，其余=已结束 */
+function conversationStatusLabel(status) {
+  return (status || 'active') === 'active' ? '进行中' : '已结束'
+}
 
 const filteredConversations = computed(() => {
   const key = conversationKeyword.value.trim().toLowerCase()
@@ -321,6 +331,10 @@ onBeforeUnmount(() => {
 
 .conversation__status {
   color: #2c8a3f;
+}
+
+.conversation__status--closed {
+  color: var(--cs-text-muted);
 }
 
 .chat-side__footer {

@@ -7,8 +7,8 @@
 -   **后端**：FastAPI、SQLAlchemy、PostgreSQL、Redis、Milvus
 -   **Agent**：Supervisor、Planner、Executor、SubAgent、Reflection
     多智能体协作
--   **Harness**：Runtime、Lifecycle、Tool、Permission、Memory、Skill、Event、State
-    八大运行时子系统
+-   **Harness**：Runtime、Lifecycle、Tool、Permission、Memory、Skill、Event、State、Sandbox
+    九大运行时子系统
 -   **前端**：Vue 3、Vite、Pinia、Vue Router、Element Plus
 -   **RAG**：BM25、向量检索、RRF 融合、可选 Reranker
 
@@ -40,7 +40,7 @@
 
 ### 智能客服
 
--   多轮对话、会话列表与历史消息持久化
+-   多轮对话、会话列表与历史消息持久化；请求未带 `conversation_id` 时自动创建会话
 -   意图识别、任务规划、子 Agent 执行和结果反思
 -   SSE 流式输出思考状态、执行计划、工具调用、工具结果和最终答复
 -   支持用户主动转人工；需要人工处理时创建或更新工单
@@ -119,7 +119,7 @@
 ## Agent Harness 设计
 
 Agent Harness 为 Agent
-提供统一的运行时支撑，将运行控制、工具执行、权限、记忆、技能、事件和状态管理拆分为八个子系统。
+提供统一的运行时支撑，将运行控制、工具执行、权限、记忆、技能、事件、状态和沙箱管理拆分为九个子系统。
 
   ------------------------------------------------------------------------------------
   子系统                              主要职责
@@ -141,6 +141,9 @@ Agent Harness 为 Agent
   **Event Manager**                   事件总线、事件持久化与 SSE 实时订阅
 
   **State Manager**                   任务状态管理、阶段推进、检查点保存与恢复
+
+  **Sandbox**                         一次性 Docker 容器中隔离执行 Python 代码；禁网、
+                                      只读根文件系统、非 root，限制 CPU/内存/进程/超时
   ------------------------------------------------------------------------------------
 
 这些子系统共同为 Agent 提供可管理、可追踪和可扩展的执行环境。
@@ -232,6 +235,61 @@ ContextBuilder 组装上下文
 
 ------------------------------------------------------------------------
 
+## 代码执行沙箱
+
+沙箱子系统在一次性 Docker 容器中执行 Python 代码，提供两种安全档位：
+
+| 档位 | 工具 | 能力 | 镜像 |
+|------|------|------|------|
+| 安全模式 | `python_execute` | 单段 Python、无文件、无网络 | `SANDBOX_IMAGE` |
+| 工作区模式 | `python_workspace_exec`、`sandbox_file_write/read/list` | 会话工作区读写、pandas/matplotlib、产物下载 | `SANDBOX_WORKSPACE_IMAGE` |
+
+共同隔离策略：容器按需创建、结束即销毁；默认禁网、根文件系统只读、非 root
+（uid 65534）、丢弃全部 capabilities、`no-new-privileges`、独立 tmpfs，
+并限制 CPU、内存、PID 数与执行时长。代码以 `python -I` 运行。
+
+### 工作区模式（P1）
+
+- 工作区按会话隔离：`data/sandboxes/{session_id}/`，读写挂载到容器
+  `/workspace`；执行完文件保留在宿主机。
+- 路径强制禁锢在工作区内，拒绝绝对路径、`..` 与符号链接逃逸。
+- 配额：默认单工作区 100MB、单文件 20MB、文件数 1000；执行期间有配额
+  看门狗，超限立即终止容器（`WORKSPACE_QUOTA_EXCEEDED`）。
+- TTL 默认 7 天，访问刷新；`/sandbox/status` 会触发过期清理。
+- **不挂载真实项目源码、`.env`、数据库目录**；仍默认禁网、无 Shell、无 pip。
+- 执行工具标记为 `critical`：`admin` 直接执行，其它 staff 角色需人工审批；
+  `customer` 无权限。
+
+镜像需本地预置，**不会自动拉取**：
+
+``` bash
+# 安全模式（通常已在本地）
+docker pull python:3.12.16-bookworm
+# 工作区模式：预装 pandas/numpy/matplotlib/openpyxl
+docker build -t harness-sandbox:p1 back/docker/sandbox
+```
+
+管理接口（`StaffUser`）：
+
+  方法   路径                                             说明
+  ------ ------------------------------------------------ ------------------------------------
+  GET    `/api/v1/sandbox/status`                        运行状态、镜像与工作区配置
+  GET    `/api/v1/sandbox/config`                        只读配置
+  GET    `/api/v1/sandbox/executions`                    工作区执行记录
+  GET    `/api/v1/sandbox/workspaces/{session_id}`       工作区概览
+  GET    `/api/v1/sandbox/workspaces/{sid}/files`        文件列表
+  POST   `/api/v1/sandbox/workspaces/{sid}/files`        上传文件（multipart）
+  GET    `/api/v1/sandbox/workspaces/{sid}/files/download` 下载产物
+  DELETE `/api/v1/sandbox/workspaces/{sid}/files`        删除文件
+  DELETE `/api/v1/sandbox/workspaces/{sid}`              删除工作区
+
+执行入口复用 `POST /api/v1/tools/{tool}/execute`，统一经过权限校验与高风险审批。
+
+> 后端若运行在容器内，需挂载 `/var/run/docker.sock` 才能创建沙箱容器；
+> 这是高敏感权限，生产环境建议改用独立执行服务或受限 socket 代理。
+
+------------------------------------------------------------------------
+
 ## 项目结构
 
 ``` text
@@ -240,7 +298,7 @@ Harness Deep Agent_code/
 │   ├── app/
 │   │   ├── api/v1/             # REST API 路由
 │   │   ├── agents/             # Supervisor、Planner、Executor、SubAgents、Reflection
-│   │   ├── harness/            # Harness 八大子系统
+│   │   ├── harness/            # Harness 九大子系统（含 Sandbox）
 │   │   ├── core/               # 配置、安全、日志、异常与 RBAC
 │   │   ├── database/           # PostgreSQL、Redis、Milvus
 │   │   ├── llm/                # Mock、OpenAI、Ollama 等模型接入
@@ -386,6 +444,19 @@ npm run preview
   `OLLAMA_MODEL`、`OLLAMA_BASE_URL`   Ollama 模型配置
   `RAG_TOP_K`、`RAG_CANDIDATE_K`      RAG 检索数量配置
   `KNOWLEDGE_DIR`                     知识库数据目录
+  `SANDBOX_ENABLED`                   沙箱总开关
+  `SANDBOX_IMAGE`                     沙箱镜像（需本地已存在）
+  `SANDBOX_TIMEOUT_SECONDS`           默认执行超时
+  `SANDBOX_MAX_TIMEOUT_SECONDS`       调用方可指定的超时上限
+  `SANDBOX_MEMORY_MB`、`SANDBOX_CPUS` 内存与 CPU 限制
+  `SANDBOX_MAX_CONCURRENCY`           并发容器上限
+  `SANDBOX_NETWORK_ENABLED`           是否允许沙箱联网（默认关闭）
+  `SANDBOX_WORKSPACE_IMAGE`           工作区镜像（默认 `harness-sandbox:p1`）
+  `SANDBOX_WORKSPACE_DIR`             工作区根目录
+  `SANDBOX_WORKSPACE_TTL_DAYS`        工作区过期天数
+  `SANDBOX_WORKSPACE_MAX_BYTES`       单工作区容量上限
+  `SANDBOX_WORKSPACE_MAX_FILE_BYTES`  单文件上限
+  `SANDBOX_WORKSPACE_MAX_FILES`       单工作区文件数上限
 
 完整配置项及默认值请查看 `back/.env.example`。
 
@@ -478,6 +549,11 @@ npm run build
     不可用时使用进程内向量检索，进程重启后可从知识文档重建索引。
 -   **单进程状态**：Runtime、Harness
     子系统和部分记忆管理器使用进程内单例；多副本部署需要进一步引入分布式协调。
+-   **沙箱依赖 Docker**：Docker 不可用或镜像未预置时沙箱工具返回
+    `SANDBOX_UNAVAILABLE` / `IMAGE_MISSING`；容器化后端需额外挂载
+    `/var/run/docker.sock`。
+-   **工作区沙箱 P1 边界**：支持文件读写、pandas/matplotlib 与产物下载，
+    但**不支持 Shell、联网、pip 安装和项目源码挂载**；这些属于后续 P2/P3。
 -   **Docker 依赖清单**：当前 Dockerfile 需要
     `requirements.txt`，构建前请确认该文件已准备好。
 -   **生产安全**：生产环境应关闭 DEBUG、替换 JWT
