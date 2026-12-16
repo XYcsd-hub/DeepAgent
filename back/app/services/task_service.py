@@ -5,6 +5,34 @@
 - 进度、标题、agent_id 等附加信息放在 input_data / output_data（JSONB）；
 - 事件查询读取 agent_events（run_id 关联 agent_runs.run_id）。
 数据库不可用时保留进程内任务存储作为降级。
+
+核心业务流程：
+1. 任务创建：生成 task_no，写入 agent_runs（或内存降级存储），发布 task.created 事件。
+2. 后台调度：auto_run 时通过事件循环任务或后台线程执行 AgentRunner。
+3. 任务执行：更新运行中进度，执行完成后回写成功/失败/取消状态与结果。
+4. 任务查询：分页列表、详情、事件列表、状态统计与总览聚合。
+5. 任务取消：校验状态后标记取消，并通知任务仓库与调度器。
+
+核心流程：
+1. 存储可用性探测（database_ready）
+选择数据库或内存存储
+带 TTL 缓存执行 SELECT 1 探测数据库，不可用时后续读写自动降级到进程内 _memory_tasks。
+
+2. 任务创建（create_task / _make_task_no / _publish）
+写入任务并广播事件
+生成 TASK 前缀 task_no，组织输入数据并以 PENDING 状态写入 agent_runs（失败写内存），发布 task.created 事件，auto_run 且有 message 时调用 _schedule_run 后台执行。
+
+3. 后台执行（_schedule_run / _execute_task）
+调度 AgentRunner 执行任务
+在当前事件循环创建协程任务，无事件循环时使用守护线程运行；执行前检查取消标记，置为 RUNNING 后调用 agent_runner.run，最终回写 SUCCEEDED、FAILED 或 CANCELLED 与结果进度。
+
+4. 任务查询与统计（list_tasks / get_task / task_events / task_stats / task_overview）
+聚合任务信息
+分页筛选 agent_runs（支持状态、会话、类型与 input_data 中的 agent_id），读取事件缓存或 agent_events，并按状态统计数量与聚合调度器快照。
+
+5. 任务取消（cancel_task / _mark_cancelled）
+终止进行中任务
+仅运行中/等待中任务可取消，写入 CANCELLED 状态与结束时间后调用 task_repository.mark_cancelled 并通知 task_scheduler 停止执行。
 """
 
 from __future__ import annotations
@@ -43,10 +71,12 @@ _background_tasks: set[asyncio.Task] = set()
 # ---------------------------------------------------------------------------
 # 基础设施探测与工具函数
 # ---------------------------------------------------------------------------
+# 探测数据库是否可用（带 TTL 缓存）
 def database_ready(force: bool = False) -> bool:
     """带缓存的数据库可用性探测，避免无库时反复等待连接超时。"""
     global _db_state, _db_checked_at
     now = time.monotonic()
+    # 缓存有效期内直接复用上次探测结果
     if not force and _db_state is not None and (now - _db_checked_at) < _DB_CHECK_TTL:
         return _db_state
     _db_checked_at = now
@@ -60,14 +90,17 @@ def database_ready(force: bool = False) -> bool:
     return _db_state
 
 
+# 获取当前 UTC 时间
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# 生成任务编号（TASK + 时间戳 + 随机后缀）
 def _make_task_no() -> str:
     return f"TASK{_utcnow():%Y%m%d%H%M%S}{uuid.uuid4().hex[:8].upper()}"
 
 
+# 延迟加载 SupervisorAgent
 def _load_supervisor() -> Any:
     try:
         from app.agents.supervisor.supervisor_agent import get_supervisor_agent
@@ -78,6 +111,7 @@ def _load_supervisor() -> Any:
         return None
 
 
+# 延迟加载任务调度器（尝试多个候选模块路径）
 def _load_task_scheduler() -> Any:
     for module_path in ("app.harness.runtime", "app.harness.runtime.task_scheduler"):
         try:
@@ -90,6 +124,7 @@ def _load_task_scheduler() -> Any:
     return None
 
 
+# 延迟加载事件管理器
 def _load_event_manager() -> Any:
     for module_path in ("app.harness.event_manager", "app.harness.event_manager.event_manager"):
         try:
@@ -102,6 +137,7 @@ def _load_event_manager() -> Any:
     return None
 
 
+# 发布任务事件（管理器缺失或失败时忽略）
 def _publish(event_type: str, payload: dict[str, Any], *, task_no: str | None = None) -> None:
     manager = _load_event_manager()
     if manager is None:
@@ -120,6 +156,7 @@ def _publish(event_type: str, payload: dict[str, Any], *, task_no: str | None = 
 # ---------------------------------------------------------------------------
 # ORM → API 映射
 # ---------------------------------------------------------------------------
+# 把 AgentRun ORM 行映射为 TaskOut
 def _run_out(run: AgentRun) -> TaskOut:
     input_data = dict(run.input_data or {})
     output_data = dict(run.output_data or {})
@@ -142,18 +179,21 @@ def _run_out(run: AgentRun) -> TaskOut:
     )
 
 
+# 统一把 ORM 对象或字典转换为 TaskOut
 def _task_out(task: Any) -> TaskOut:
     if isinstance(task, AgentRun):
         return _run_out(task)
     return TaskOut.model_validate(task)
 
 
+# 按任务编号查找 AgentRun
 def _find_run(session: Any, task_no: str) -> AgentRun | None:
     return session.execute(
         select(AgentRun).where(AgentRun.run_id == task_no)
     ).scalar_one_or_none()
 
 
+# 更新任务状态/结果/进度（数据库优先，失败时更新内存）
 def _update_task(task_no: str, **fields: Any) -> None:
     """更新 agent_runs（数据库优先，失败时更新内存任务）。"""
     if database_ready():
@@ -169,6 +209,7 @@ def _update_task(task_no: str, **fields: Any) -> None:
                         run.started_at = fields["started_at"]
                     if "finished_at" in fields:
                         run.finished_at = fields["finished_at"]
+                    # 附加结果与进度合并写入 output_data
                     output = dict(run.output_data or {})
                     if "result" in fields and isinstance(fields["result"], dict):
                         output.update(fields["result"])
@@ -190,6 +231,7 @@ def _update_task(task_no: str, **fields: Any) -> None:
 # ---------------------------------------------------------------------------
 # 内存降级
 # ---------------------------------------------------------------------------
+# 在内存任务中按主键或任务编号查找
 def _memory_find(task_no: str | int | None = None) -> dict[str, Any] | None:
     with _memory_lock:
         for item in _memory_tasks.values():
@@ -203,6 +245,7 @@ def _memory_find(task_no: str | int | None = None) -> dict[str, Any] | None:
     return None
 
 
+# 内存任务的分页筛选查询
 def _memory_list(
     *, page: int, page_size: int, status: str | None, agent_id: int | None
 ) -> tuple[list[dict[str, Any]], int]:
@@ -221,6 +264,7 @@ def _memory_list(
 # ---------------------------------------------------------------------------
 # CRUD
 # ---------------------------------------------------------------------------
+# 分页查询任务列表
 def list_tasks(
     db: Any,
     *,
@@ -241,6 +285,7 @@ def list_tasks(
             if task_type:
                 conditions.append(AgentRun.task_type == task_type)
             if agent_id is not None:
+                # agent_id 存放在 JSONB 字段 input_data 中，需按整数比较
                 conditions.append(
                     AgentRun.input_data["agent_id"].as_integer() == agent_id
                 )
@@ -265,6 +310,7 @@ def list_tasks(
     return [_task_out(item) for item in items], total
 
 
+# 按主键获取任务详情
 def get_task(db: Any, task_id: int) -> TaskOut:
     if database_ready():
         try:
@@ -279,6 +325,7 @@ def get_task(db: Any, task_id: int) -> TaskOut:
     return _task_out(item)
 
 
+# 创建任务
 def create_task(db: Any, payload: TaskCreate, user: Any = None) -> TaskOut:
     """创建任务（agent_runs）；``auto_run`` 为真且带 message 时后台执行。"""
     task_no = _make_task_no()
@@ -308,6 +355,7 @@ def create_task(db: Any, payload: TaskCreate, user: Any = None) -> TaskOut:
         status=TaskStatus.PENDING,
     )
     task: TaskOut | None = None
+    # 优先写入数据库，失败时降级到内存存储
     if database_ready():
         try:
             db.add(run)
@@ -345,12 +393,14 @@ def create_task(db: Any, payload: TaskCreate, user: Any = None) -> TaskOut:
             _memory_tasks[task_id] = item
         task = _task_out(item)
 
+    # 广播任务创建事件
     _publish(
         "task.created",
         {"task_no": task.task_no, "task_type": task.task_type, "title": task.title},
         task_no=task.task_no,
     )
 
+    # 需要自动执行时调度后台任务
     if payload.auto_run and payload.message:
         _schedule_run(
             task_id=task.id,
@@ -365,8 +415,10 @@ def create_task(db: Any, payload: TaskCreate, user: Any = None) -> TaskOut:
     return task
 
 
+# 取消任务
 def cancel_task(db: Any, task_id: int) -> TaskOut:
     task = get_task(db, task_id)
+    # 仅运行中/等待中的任务可以取消
     if task.status not in (TaskStatus.RUNNING, TaskStatus.PENDING):
         raise BusinessError(f"任务当前状态为 {task.status}，无法取消")
 
@@ -380,6 +432,7 @@ def cancel_task(db: Any, task_id: int) -> TaskOut:
                 run.error_message = "用户取消"
                 db.commit()
                 db.refresh(run)
+                # 通知任务仓库与调度器停止执行
                 _mark_cancelled(task.task_no)
                 return _run_out(run)
         except Exception as exc:  # pragma: no cover - 依赖环境
@@ -389,6 +442,7 @@ def cancel_task(db: Any, task_id: int) -> TaskOut:
             except Exception:
                 pass
 
+    # 降级：更新内存任务记录
     with _memory_lock:
         item = _memory_tasks.get(task_id)
         if item is None:
@@ -401,6 +455,7 @@ def cancel_task(db: Any, task_id: int) -> TaskOut:
     return _task_out(item)
 
 
+# 标记任务已取消并通知调度器
 def _mark_cancelled(task_no: str) -> None:
     try:
         task_repository.mark_cancelled(task_no)
@@ -414,10 +469,12 @@ def _mark_cancelled(task_no: str) -> None:
             logger.debug("调度器取消任务失败: %s", exc)
 
 
+# 查询任务相关事件（事件管理器内存缓存优先，最后回退数据库）
 def task_events(db: Any, task_id: int, limit: int = 100) -> dict[str, Any]:
     task = get_task(db, task_id)
     items: list[dict[str, Any]] = []
     manager = _load_event_manager()
+    # 优先从事件管理器的历史缓存读取
     if manager is not None:
         try:
             if hasattr(manager, "history"):
@@ -431,6 +488,7 @@ def task_events(db: Any, task_id: int, limit: int = 100) -> dict[str, Any]:
         except Exception as exc:  # pragma: no cover - 依赖环境
             logger.warning("读取任务事件失败: %s", exc)
 
+    # 其次尝试事件总线
     if not items:
         try:
             from app.harness.event_manager import event_bus
@@ -439,6 +497,7 @@ def task_events(db: Any, task_id: int, limit: int = 100) -> dict[str, Any]:
         except Exception:
             items = []
 
+    # 最后回退到数据库 agent_events 表
     if not items:
         try:
             rows = db.execute(
@@ -468,6 +527,7 @@ def task_events(db: Any, task_id: int, limit: int = 100) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 统计与后台执行
 # ---------------------------------------------------------------------------
+# 统计任务数量（按状态聚合）
 def task_stats(db: Any) -> dict[str, Any]:
     if database_ready():
         try:
@@ -485,6 +545,7 @@ def task_stats(db: Any) -> dict[str, Any]:
         except Exception as exc:  # pragma: no cover - 依赖环境
             logger.warning("统计任务失败，使用内存数据: %s", exc)
 
+    # 降级：遍历内存任务统计各状态数量
     with _memory_lock:
         items = list(_memory_tasks.values())
     by_status: dict[str, int] = {}
@@ -499,6 +560,7 @@ def task_stats(db: Any) -> dict[str, Any]:
     }
 
 
+# 任务总览：统计 + 最近任务 + 调度器快照
 def task_overview(db: Any) -> dict[str, Any]:
     stats = task_stats(db)
     recent, _ = list_tasks(db, page=1, page_size=5)
@@ -516,6 +578,7 @@ def task_overview(db: Any) -> dict[str, Any]:
     }
 
 
+# 调度后台执行任务
 def _schedule_run(
     *,
     task_id: int,
@@ -540,16 +603,19 @@ def _schedule_run(
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
+        # 当前无运行中的事件循环时，改用守护线程执行协程
         thread = threading.Thread(
             target=lambda: asyncio.run(coro_factory()), daemon=True
         )
         thread.start()
         return
+    # 在现有事件循环中创建后台任务，并持有引用避免被回收
     job = loop.create_task(coro_factory())
     _background_tasks.add(job)
     job.add_done_callback(_background_tasks.discard)
 
 
+# 后台执行任务的协程入口
 async def _execute_task(
     *,
     task_id: int,
@@ -562,6 +628,7 @@ async def _execute_task(
     actor: int | None,
 ) -> None:
     """后台执行任务：内部自建数据库会话，不跨请求复用 Session。"""
+    # 执行前先检查是否已被取消
     try:
         if task_repository.is_cancelled(task_no):
             _update_task(task_no, status=TaskStatus.CANCELLED, finished_at=_utcnow())
@@ -592,6 +659,7 @@ async def _execute_task(
         if not isinstance(result, dict):
             result = {"answer": str(result)}
 
+        # 执行完成后再次检查取消标记，避免覆盖取消状态
         try:
             cancelled = task_repository.is_cancelled(task_no)
         except Exception:
@@ -615,6 +683,7 @@ async def _execute_task(
         )
     except Exception as exc:  # pragma: no cover - 依赖环境
         logger.warning("后台任务执行失败 %s: %s", task_no, exc)
+        # 执行异常：标记任务失败并记录错误信息
         _update_task(
             task_no,
             status=TaskStatus.FAILED,

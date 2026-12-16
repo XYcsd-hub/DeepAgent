@@ -1,9 +1,42 @@
 """主控 Agent：意图识别 → 任务规划 → 子 Agent 调度 → 结果反思 → 生成中文答复。
 
+实现了六个核心功能：
+1. 上下文组装：合并系统提示词、记忆与最近历史，并写入本轮用户消息。
+2. 意图识别：判断客户诉求属于订单、退款、物流、投诉、知识还是客户会员等业务意图。
+3. 任务规划：调用规划器生成 2~4 步执行计划，并推送计划事件。
+4. 子 Agent 调度：通过执行器按步骤调用专业子 Agent 与业务工具。
+5. 结果反思：校验执行结果，必要时对有界重试只读步骤或转人工建单。
+6. 答复生成：优先调用 LLM 组织答复，不可用时根据工具结果拼装中文回复并写入记忆。
+
 对外提供：
 - ``run``：一次性返回完整结果；
 - ``stream``：异步生成器，按 ``thinking/plan/tool_call/tool_result/message/done/error``
   顺序产出事件，内部与 ``run`` 共用同一套执行流程（工具只执行一次）。
+
+核心流程：
+1. 对外执行入口（run / stream）
+统一消费执行事件
+run 遍历 _run_events 收集 done 事件返回结果（异常时给出兜底结果），stream 直接逐条产出事件供前端展示。
+
+2. 事件队列包装（_run_events）
+异步执行主流程
+生成 session_id 与 task_no，创建队列并通过 emit 写入带时间戳事件；后台 worker 运行 _execute_flow，异常转 error 事件，finally 写入结束标记。
+
+3. 主流程编排（_execute_flow）
+串联六阶段处理
+依次组装上下文并写入用户消息、调用 planner.detect_intent 识别意图、planner.plan 生成计划、executor.execute 调度子 Agent、reflector.reflect 校验结果、_generate_answer 生成答复。
+
+4. 有界重试（_retry_failed_steps）
+补跑失败只读步骤
+反思建议重试且尚未重试过时，筛选未成功且不含写工具的步骤组成新计划，交给 executor.execute 执行一次并重新反思。
+
+5. 答复与转人工（_generate_answer / _compose_answer）
+生成最终回复
+优先调用 LLM 生成答复，不可用或 mock 模式时按工具结果拼装中文段落；反思建议或客户明确要求转人工时创建工单或提示人工联系方式。
+
+6. 记忆与状态落库（_remember_user / _remember_assistant / _remember_long_term / _update_state）
+持久化执行记录
+写入用户与助手消息、摘要/长期/画像记忆，更新检查点与任务状态，并发布 task.started/progress/completed 等事件。
 """
 
 from __future__ import annotations
@@ -37,17 +70,22 @@ from app.llm.llm_manager import llm_manager
 
 logger = logging.getLogger(__name__)
 
+# 流式队列的结束标记，用于通知消费端流程已全部结束
 _SENTINEL = object()
 
 
+# 获取当前 UTC 时间的 ISO 格式字符串
 def utc_now_iso() -> str:
     """当前 UTC ISO 时间。"""
     return datetime.now(timezone.utc).isoformat()
 
 
+# 主控 Agent：协调意图识别、任务规划、子 Agent 执行、结果反思与答复生成
 class SupervisorAgent:
     """主控 Agent（进程内单例）。"""
 
+    # ------------------------------------------------------------------ 初始化
+    # 初始化主控 Agent，未注入依赖时使用全局默认实例
     def __init__(
         self,
         planner: Planner | None = None,
@@ -60,6 +98,7 @@ class SupervisorAgent:
         self.context = context_manager
 
     # ================================================================== 对外
+    # 一次性执行完整流程并返回最终结果（内部消费事件流）
     async def run(
         self,
         message: str,
@@ -96,6 +135,7 @@ class SupervisorAgent:
             }
         return final
 
+    # 流式执行：逐条产出事件，供前端实时展示处理过程
     async def stream(
         self,
         message: str,
@@ -116,6 +156,7 @@ class SupervisorAgent:
             yield event
 
     # ================================================================== 内部
+    # 把执行流程包装为异步事件队列，供 run 与 stream 共用
     async def _run_events(
         self,
         message: str,
@@ -132,6 +173,7 @@ class SupervisorAgent:
         )
         queue: asyncio.Queue = asyncio.Queue()
 
+        # 向事件队列写入事件，并同步把思考事件发布到事件总线
         def emit(event_type: str, data: dict[str, Any]) -> None:
             queue.put_nowait(
                 {"type": event_type, "data": data, "timestamp": utc_now_iso()}
@@ -152,6 +194,7 @@ class SupervisorAgent:
                     session_id=session_id,
                 )
 
+        # 后台执行主流程，异常时转换为 error 事件并在 finally 中写入结束标记
         async def worker() -> None:
             try:
                 await self._execute_flow(
@@ -173,6 +216,7 @@ class SupervisorAgent:
             finally:
                 queue.put_nowait(_SENTINEL)
 
+        # 启动后台任务，并持续从队列读取事件产出给调用方
         task = asyncio.create_task(worker())
         try:
             while True:
@@ -187,6 +231,7 @@ class SupervisorAgent:
                 await task
 
     # ------------------------------------------------------------------ 主流程
+    # 执行完整客服流程：上下文组装 → 意图识别 → 计划生成 → 子 Agent 执行 → 反思校验 → 答复生成
     async def _execute_flow(
         self,
         message: str,
@@ -400,6 +445,7 @@ class SupervisorAgent:
             answer = await self._generate_answer(
                 message, agent_context, intent, tool_calls, reflection_result
             )
+            # 判断是否需要转人工：反思建议转人工，或客户明确要求人工客服
             explicit_handoff = any(
                 word in message for word in ("转人工", "人工客服", "找人工")
             )
@@ -508,6 +554,7 @@ class SupervisorAgent:
                 session_id=session_id,
             )
             emit("done", done_data)
+        # 流程异常兜底：记录错误、更新任务状态，并返回友好提示与 done 事件
         except Exception as exc:  # noqa: BLE001 - 保证流以 done 结束
             logger.exception("客服流程执行失败: %s", exc)
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -544,6 +591,7 @@ class SupervisorAgent:
             )
 
     # ------------------------------------------------------------------ 回答
+    # 生成最终答复：优先使用 LLM，不可用或 mock 模式时使用模板拼装
     async def _generate_answer(
         self,
         message: str,
@@ -570,6 +618,7 @@ class SupervisorAgent:
                 logger.warning("LLM 生成回答失败，使用模板拼装: %s", exc)
         return self._compose_answer(message, intent, tool_calls, reflection_result)
 
+    # 根据工具调用结果拼装专业中文客服回复（不依赖 LLM）
     def _compose_answer(
         self,
         message: str,
@@ -578,6 +627,7 @@ class SupervisorAgent:
         reflection_result: dict[str, Any],
     ) -> str:
         """根据工具结果拼装专业中文客服回复（无需 LLM）。"""
+        # 无任何成功工具调用时，使用对应意图的兜底话术并附上错误原因
         successful = [item for item in tool_calls if item.get("success")]
         if not successful:
             errors = "；".join(
@@ -588,6 +638,7 @@ class SupervisorAgent:
                 base += f"\n（系统暂时无法获取业务数据：{errors}）"
             return base
 
+        # 按工具名提取各类业务结果，用于后续拼接对应的回复段落
         order = self._data_of(tool_calls, "get_order")
         tracking = self._data_of(tool_calls, "get_tracking_info")
         eligibility = self._data_of(tool_calls, "check_refund_eligibility")
@@ -607,6 +658,7 @@ class SupervisorAgent:
         membership = self._data_of(tool_calls, "get_membership")
         updated_customer = self._data_of(tool_calls, "update_customer_info")
 
+        # 依次生成业务段落，保证关键事实（单号、金额、状态、时效）完整呈现
         paragraphs: list[str] = []
         if order:
             paragraphs.append(self._order_paragraph(order))
@@ -646,6 +698,7 @@ class SupervisorAgent:
                 f"工单 {closed_ticket.get('ticket_no')} 已关闭，处理结果："
                 f"{closed_ticket.get('resolution') or '已与客户确认解决'}。"
             )
+        # 政策与 FAQ 片段：政策命中度高时只展示政策，避免无关 FAQ 干扰
         include_policy = intent in {"knowledge", "complaint_ticket", "payment_refund", "general"}
         policy_results = (policy.get("results") or []) if policy else []
         policy_strong = bool(
@@ -670,6 +723,7 @@ class SupervisorAgent:
                 "如仍有疑问，我可以为您转接人工客服进一步核实。"
             )
 
+        # 按意图选择开场白，投诉场景先致歉安抚
         opening = "您好，"
         if intent == "complaint_ticket":
             opening = "非常抱歉给您带来不好的体验，"

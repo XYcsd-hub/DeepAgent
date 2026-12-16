@@ -1,4 +1,17 @@
-"""工单生命周期：自动分类、处理日志、升级。"""
+"""工单生命周期：自动分类、处理日志、升级。
+
+核心流程：
+1. 工单自动分类与日志（test_ticket_auto_classify_and_logs）
+验证自动分类与创建日志
+使用 _ticket_payload 构造物流问题工单 POST /api/v1/tickets，断言 201 且 ticket_type=logistics，GET 工单 logs 断言首条 operation_type=create。
+
+2. 工单升级（test_ticket_escalate）
+验证升级状态与日志
+创建 other 类型工单后 POST /tickets/{id}/escalate 传入原因与 priority=high，断言 200、status=escalated，查询日志断言存在 escalate 记录。
+
+3. 添加处理备注（test_ticket_add_note）
+验证备注日志
+创建工单后 POST /tickets/{id}/logs 提交 operation_content，断言 201 且返回 operation_type=note。"""
 
 from fastapi.testclient import TestClient
 

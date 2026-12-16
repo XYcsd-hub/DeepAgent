@@ -7,6 +7,27 @@
     python scripts/init_db.py --drop --yes     # 删除全部表后重建（危险，仅开发/测试）
 
 默认使用 back/.env 中的 PG_URL。生产库已有 24 张表，正常情况不要使用 --drop。
+
+核心流程：
+1. 参数解析（main / argparse）
+解析初始化选项
+解析 --seed、--reset-admin-password、--drop、--yes；使用 --drop 但缺少 --yes 时退出码为 2。
+
+2. 表结构初始化（init_schema）
+创建或重建 24 张表
+校验 Base.metadata 表数等于 EXPECTED_TABLE_COUNT，生产环境禁止 --drop，随后执行 create_all（或先 drop_all）。
+
+3. 角色与权限补齐（seed_rbac / _ensure_roles / _ensure_permissions）
+写入 RBAC 目录数据
+按 ROLE_DEFINITIONS 和 PERMISSION_DEFINITIONS 幂等创建缺失的角色与权限记录。
+
+4. 角色权限关联（_ensure_role_permissions）
+绑定默认权限
+依据 DEFAULT_ROLE_PERMISSIONS，为各角色补齐缺失的 role_permissions 关联。
+
+5. 管理员账号（_ensure_admin）
+创建或重置管理员
+按配置查找或创建 staff 管理员并赋予 admin 角色，支持 --reset-admin-password 重置为 .env 中的 ADMIN_PASSWORD。
 """
 
 from __future__ import annotations

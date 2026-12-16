@@ -4,6 +4,33 @@
 内部调用 1~3 个业务工具并把结果汇总为契约结构::
 
     {"agent": str, "summary": str, "tool_calls": [tool_result...], "data": dict}
+
+核心功能：
+1. 提供 BaseSubAgent 抽象基类：关键词路由匹配、工具执行（含权限与数据隔离、
+   只读结果缓存、写操作保护）以及单号/手机号/邮箱/地址等提取辅助。
+2. 集中定义常见业务单号正则与状态中文名映射。
+3. 在注册表中注册全部专业子 Agent，并提供按名称查询与列表能力。
+
+核心流程：
+1. 业务域路由与提取（BaseSubAgent.match_score / matches / order_no 等）
+匹配意图与解析参数
+按关键词命中长度计算匹配得分，并用正则或上下文提取订单号、工单号、退款单号、运单号、手机号、邮箱和地址。
+
+2. 工具执行与数据隔离（BaseSubAgent.execute_tool）
+安全调用单个工具
+校验工具是否在允许列表内，按角色注入 customer_id 数据隔离，只读工具命中缓存直接返回，否则经 tool_manager 执行并缓存成功结果。
+
+3. 批量工具调用与事件推送（BaseSubAgent.run_tools）
+按计划执行多个工具
+过滤计划步骤未声明的写操作，按 limit 依次执行工具，并推送 tool_call/tool_result 事件。
+
+4. 结果汇总（BaseSubAgent.build_response / first_data / merged_data）
+构造契约返回结构
+从工具结果中提取首条成功数据或合并全部 data，附加中文摘要，生成包含 agent、summary、tool_calls、data 的响应。
+
+5. 子 Agent 注册（register_subagent / get_subagent / list_subagents）
+管理内置子 Agent
+导入六个业务子 Agent 并实例化注册到 SUBAGENTS，支持按名称查询与列表展示能力描述。
 """
 
 from __future__ import annotations
@@ -21,15 +48,22 @@ from app.harness.tool_manager.tool_manager import tool_manager
 logger = logging.getLogger(__name__)
 
 # 常见业务单号正则
+# 订单号正则（SO/ORD 前缀）
 ORDER_NO_RE = re.compile(r"(SO\d{8,}|ORD\d{6,})", re.IGNORECASE)
+# 工单号正则（TK 前缀）
 TICKET_NO_RE = re.compile(r"(TK\d{8,})", re.IGNORECASE)
+# 退款单号正则（RF 前缀）
 REFUND_NO_RE = re.compile(r"(RF\d{8,})", re.IGNORECASE)
+# 运单号正则（常见快递公司前缀）
 TRACKING_NO_RE = re.compile(
     r"\b((?:SF|YT|JD|ZTO|STO|YTO|EMS|DBL)\d{8,})\b", re.IGNORECASE
 )
+# 中国大陆手机号正则
 PHONE_RE = re.compile(r"\b(1[3-9]\d{9})\b")
+# 邮箱地址正则
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 
+# 状态码到中文名称的映射
 STATUS_LABELS: dict[str, str] = {
     "pending_payment": "待支付",
     "paid": "已支付待发货",
@@ -62,12 +96,17 @@ STATUS_LABELS: dict[str, str] = {
 }
 
 
+# 子 Agent 抽象基类
 class BaseSubAgent(ABC):
     """子 Agent 抽象基类。"""
 
+    # 子 Agent 名称（用于路由与注册）
     name: str = "base"
+    # 子 Agent 能力描述
     description: str = ""
+    # 业务域关键词列表（用于匹配客户问题）
     keywords: list[str] = []
+    # 该子 Agent 可调用的工具名称列表
     tools: list[str] = []
 
     # 写操作工具：只有计划步骤显式声明时才允许执行
@@ -86,22 +125,26 @@ class BaseSubAgent(ABC):
     )
 
     # ------------------------------------------------------------------ 路由
+    # 计算关键词匹配得分（命中词长度之和）
     def match_score(self, query: str) -> int:
         """关键词匹配得分（命中词长度之和）。"""
         text = query or ""
         return sum(len(word) for word in self.keywords if word in text)
 
+    # 判断问题是否匹配该子 Agent 业务域
     def matches(self, query: str) -> bool:
         """是否匹配该子 Agent 的业务域。"""
         return self.match_score(query) > 0
 
     # ------------------------------------------------------------------ 执行
+    # 处理客户请求（子类实现）
     @abstractmethod
     async def handle(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
         """处理客户请求，返回契约结构。"""
         raise NotImplementedError
 
     # -- 工具调用 ---------------------------------------------------------
+    # 执行单个工具（含权限、客户数据隔离与只读缓存）
     def execute_tool(
         self, name: str, arguments: dict[str, Any] | None, context: dict[str, Any]
     ) -> dict[str, Any]:
@@ -110,11 +153,13 @@ class BaseSubAgent(ABC):
         同一次任务内对相同参数的只读工具做结果缓存，避免多个步骤重复查询；
         写操作永不缓存，保证状态变更真实生效。
         """
+        # 过滤掉多余的空参数
         clean = {
             key: value
             for key, value in (arguments or {}).items()
             if value is not None and value != ""
         }
+        # 校验工具是否在当前 Agent 配置允许范围内
         allowed_tools = context.get("allowed_tools")
         if allowed_tools is None:
             allowed_tools = (context.get("agent_config") or {}).get("tools")
@@ -142,6 +187,7 @@ class BaseSubAgent(ABC):
                 }
         if context_customer_id is not None:
             try:
+                # 查询工具参数定义，若声明了 customer_id 则注入会话客户范围
                 spec = tool_manager.get(name)
                 properties = (getattr(spec, "parameters", None) or {}).get(
                     "properties"
@@ -151,6 +197,7 @@ class BaseSubAgent(ABC):
                         clean["customer_id"] = context_customer_id
             except Exception:
                 pass
+        # 只读工具尝试命中本任务内的结果缓存
         cache = context.get("tool_cache")
         cache_key = None
         if isinstance(cache, dict) and name not in self.WRITE_TOOLS:
@@ -161,6 +208,7 @@ class BaseSubAgent(ABC):
                 result["_cached"] = True
                 return result
         try:
+            # 通过工具管理器统一执行（内部处理权限与审计）
             result = tool_manager.execute(
                 name,
                 clean,
@@ -177,15 +225,18 @@ class BaseSubAgent(ABC):
                 "error": str(exc),
                 "duration_ms": 0.0,
             }
+        # 成功结果写入缓存（写操作不缓存）
         if cache_key is not None and result.get("success"):
             cache[cache_key] = copy.deepcopy(result)
         return result
 
+    # 生成只读工具缓存键
     @staticmethod
     def _cache_key(name: str, arguments: dict[str, Any]) -> str:
         """只读工具缓存键：工具名 + 排序后的参数 JSON。"""
         return f"{name}:{json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)}"
 
+    # 批量执行工具并推送 tool_call / tool_result 事件
     def run_tools(
         self,
         calls: list[tuple[str, dict[str, Any]]],
@@ -202,6 +253,7 @@ class BaseSubAgent(ABC):
         emit = context.get("emit")
         step_tools = [str(item) for item in (context.get("step_tools") or [])]
         filtered: list[tuple[str, dict[str, Any]]] = []
+        # 过滤掉计划步骤未声明的写操作
         for name, arguments in calls:
             if step_tools and name in self.WRITE_TOOLS and name not in step_tools:
                 logger.info(
@@ -212,6 +264,7 @@ class BaseSubAgent(ABC):
                 )
                 continue
             filtered.append((name, arguments))
+        # 按数量上限依次执行工具并推送事件
         for name, arguments in filtered[:limit]:
             clean = {
                 key: value
@@ -219,6 +272,7 @@ class BaseSubAgent(ABC):
                 if value is not None and value != ""
             }
             result = self.execute_tool(name, clean, context)
+            # 缓存命中的结果直接返回，不重复推送事件
             if result.pop("_cached", False):
                 result["cached"] = True
                 results.append(result)
@@ -244,6 +298,7 @@ class BaseSubAgent(ABC):
         return results
 
     # ------------------------------------------------------------------ 取值
+    # 提取订单号（优先从 query 正则匹配，其次读上下文）
     def order_no(self, query: str, context: dict[str, Any]) -> str | None:
         """从 query / context 提取订单号。"""
         match = ORDER_NO_RE.search(query or "")
@@ -252,6 +307,7 @@ class BaseSubAgent(ABC):
         value = context.get("order_no")
         return str(value) if value else None
 
+    # 提取工单号
     def ticket_no(self, query: str, context: dict[str, Any]) -> str | None:
         """从 query / context 提取工单号。"""
         match = TICKET_NO_RE.search(query or "")
@@ -260,6 +316,7 @@ class BaseSubAgent(ABC):
         value = context.get("ticket_no")
         return str(value) if value else None
 
+    # 提取退款单号
     def refund_no(self, query: str, context: dict[str, Any]) -> str | None:
         """从 query / context 提取退款单号。"""
         match = REFUND_NO_RE.search(query or "")
@@ -268,6 +325,7 @@ class BaseSubAgent(ABC):
         value = context.get("refund_no")
         return str(value) if value else None
 
+    # 提取运单号
     def tracking_no(self, query: str, context: dict[str, Any]) -> str | None:
         """从 query / context 提取运单号。"""
         match = TRACKING_NO_RE.search(query or "")
@@ -276,6 +334,7 @@ class BaseSubAgent(ABC):
         value = context.get("tracking_no")
         return str(value) if value else None
 
+    # 从上下文读取客户 ID
     @staticmethod
     def customer_id(context: dict[str, Any]) -> int | None:
         """从上下文读取客户 ID。"""
@@ -285,23 +344,27 @@ class BaseSubAgent(ABC):
         except (TypeError, ValueError):
             return None
 
+    # 判断文本是否包含任一关键词
     @staticmethod
     def wants(query: str, *words: str) -> bool:
         """判断 query 是否包含任一关键词。"""
         return any(word in (query or "") for word in words)
 
+    # 从文本中提取手机号
     @staticmethod
     def extract_phone(query: str) -> str | None:
         """提取手机号。"""
         match = PHONE_RE.search(query or "")
         return match.group(1) if match else None
 
+    # 从文本中提取邮箱
     @staticmethod
     def extract_email(query: str) -> str | None:
         """提取邮箱。"""
         match = EMAIL_RE.search(query or "")
         return match.group(0) if match else None
 
+    # 从“地址改成 xxx / 寄到 xxx”中提取新地址
     @staticmethod
     def extract_address(query: str) -> str | None:
         """从“地址改成 xxx / 寄到 xxx”中提取新地址。"""
@@ -315,16 +378,19 @@ class BaseSubAgent(ABC):
         return None
 
     # ------------------------------------------------------------------ 汇总
+    # 状态码转中文名
     @staticmethod
     def status_label(status: str | None) -> str:
         """状态中文名。"""
         return STATUS_LABELS.get(str(status or ""), str(status or "未知"))
 
+    # 筛选成功的工具结果
     @staticmethod
     def successful(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """筛选成功的工具结果。"""
         return [item for item in results if item.get("success")]
 
+    # 取指定工具第一个成功结果的数据
     def first_data(self, results: list[dict[str, Any]], tool: str) -> dict[str, Any]:
         """取指定工具第一个成功结果的数据。"""
         for item in results:
@@ -332,6 +398,7 @@ class BaseSubAgent(ABC):
                 return item["data"]
         return {}
 
+    # 合并所有成功结果的数据
     def merged_data(self, results: list[dict[str, Any]]) -> dict[str, Any]:
         """合并所有成功结果的数据。"""
         merged: dict[str, Any] = {}
@@ -341,6 +408,7 @@ class BaseSubAgent(ABC):
                 merged.update(data)
         return merged
 
+    # 汇总所有失败工具的原因
     @staticmethod
     def errors_text(results: list[dict[str, Any]]) -> str:
         """汇总失败原因。"""
@@ -351,6 +419,7 @@ class BaseSubAgent(ABC):
         ]
         return "；".join(errors)
 
+    # 构造契约要求的返回结构
     def build_response(
         self, summary: str, results: list[dict[str, Any]], data: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -362,6 +431,7 @@ class BaseSubAgent(ABC):
             "data": data if data is not None else self.merged_data(results),
         }
 
+    # 安全推送事件（回调异常时仅记录日志）
     @staticmethod
     def _emit(
         emit: Callable[[str, dict[str, Any]], None] | None,
@@ -380,20 +450,24 @@ class BaseSubAgent(ABC):
 # 注册表
 # ---------------------------------------------------------------------------
 
+# 已注册子 Agent 映射：名称 -> 子 Agent 实例
 SUBAGENTS: dict[str, BaseSubAgent] = {}
 
 
+# 注册子 Agent 到全局注册表
 def register_subagent(agent: BaseSubAgent) -> BaseSubAgent:
     """注册子 Agent。"""
     SUBAGENTS[agent.name] = agent
     return agent
 
 
+# 按名称获取子 Agent
 def get_subagent(name: str) -> BaseSubAgent | None:
     """按名称获取子 Agent。"""
     return SUBAGENTS.get(str(name or ""))
 
 
+# 列出全部子 Agent 的能力描述
 def list_subagents() -> list[dict[str, Any]]:
     """列出全部子 Agent 的能力描述。"""
     return [
@@ -407,6 +481,7 @@ def list_subagents() -> list[dict[str, Any]]:
     ]
 
 
+# 导入各业务子 Agent 并自动注册
 from app.agents.subagents.account_agent import AccountAgent  # noqa: E402
 from app.agents.subagents.knowledge_agent import KnowledgeAgent  # noqa: E402
 from app.agents.subagents.logistics_agent import LogisticsAgent  # noqa: E402
@@ -414,9 +489,11 @@ from app.agents.subagents.order_agent import OrderAgent  # noqa: E402
 from app.agents.subagents.payment_agent import PaymentAgent  # noqa: E402
 from app.agents.subagents.ticket_agent import TicketAgent  # noqa: E402
 
+# 实例化并注册全部内置子 Agent
 for _cls in (OrderAgent, PaymentAgent, LogisticsAgent, TicketAgent, KnowledgeAgent, AccountAgent):
     register_subagent(_cls())
 
+# 模块导出列表
 __all__ = [
     "BaseSubAgent",
     "SUBAGENTS",

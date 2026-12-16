@@ -1,4 +1,21 @@
-"""沙箱管理接口测试。"""
+"""沙箱管理接口测试。
+
+核心流程：
+1. 沙箱状态与配置（test_sandbox_status / test_sandbox_config）
+验证配置与镜像信息
+携带认证头 GET /api/v1/sandbox/status 断言 enabled、docker.available、镜像名 python:3.12.16-bookworm、max_concurrency=2 与工作区镜像；GET /api/v1/sandbox/config 断言超时与网络等配置。
+
+2. 执行记录分页（test_sandbox_executions）
+验证执行列表结构
+携带认证头 GET /api/v1/sandbox/executions，断言 200 且 data 含 items、page=1、page_size=20。
+
+3. 访问权限控制（test_sandbox_requires_staff）
+验证仅员工可用
+使用 customer_headers 访问 /api/v1/sandbox/status，断言返回 403。
+
+4. 工具列表与元数据（test_python_execute_visible_in_tool_list / test_workspace_tools_visible_in_tool_list / test_python_execute_metadata）
+验证沙箱工具暴露
+查询 /api/v1/tools 断言包含 python_execute 以及四个工作区工具，查询 /api/v1/tools/python_execute 断言 permission=sandbox:execute、risk_level=critical、requires_approval=True。"""
 
 from __future__ import annotations
 

@@ -1,4 +1,22 @@
-"""数据库基础设施集成测试。"""
+"""数据库基础设施集成测试。
+
+核心流程：
+1. 元数据表数量（test_metadata_contains_exactly_24_tables）
+验证模型定义表数
+直接断言 Base.metadata.tables 长度为 24。
+
+2. 数据库结构比对（test_schema_matches_database）
+验证库表与模型一致
+调用 check_schema 断言 ok、期望表数 24、无缺失/多余表与列差异。
+
+3. 事务提交（test_session_scope_commits）
+验证 session_scope 自动提交
+写入随机角色并退出上下文，再次查询断言记录存在后删除。
+
+4. 事务回滚（test_session_scope_rolls_back）
+验证异常时自动回滚
+在 session_scope 内写入角色后抛出 RuntimeError，断言异常传播且库中查不到该角色。
+"""
 
 from __future__ import annotations
 

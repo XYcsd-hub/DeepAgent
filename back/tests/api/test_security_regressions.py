@@ -1,4 +1,25 @@
-"""安全回归测试：聊天鉴权、平台权限、客户数据隔离。"""
+"""安全回归测试：聊天鉴权、平台权限、客户数据隔离。
+
+核心流程：
+1. 聊天接口鉴权（test_chat_requires_authentication / test_anonymous_cannot_read_events）
+验证匿名拒绝
+不携带 token POST /chat/completions、POST /chat/stream 与 GET /chat/stream 断言 401/403，GET /api/v1/events 同样被拒绝。
+
+2. 响应脱敏（test_auth_responses_do_not_expose_password_hash）
+验证密码哈希不外泄
+登录 admin 并调用 /auth/me，断言响应文本中不含 password_hash 与 hashed_password。
+
+3. 平台接口权限（test_customer_cannot_access_staff_platform_apis / test_unlinked_customer_cannot_list_business_data）
+验证客户访问限制
+注册客户访问 tools、harness、monitor、agents、tasks、events、skills、memory 及工具执行均 403；管理员创建未绑定档案的 customer 账号访问订单/物流/退款/投诉/工单列表也均为 403。
+
+4. 聊天跨客户隔离（test_customer_chat_cannot_cross_customer_boundary）
+验证会话与客户边界
+注册两个客户并绑定档案，A 伪造 B 的 customer_id、conversation_id 或 session_id 调用对话与流式接口均 403，使用自己的 customer_id 则 200 且有 answer。
+
+5. 客户写工具拒绝（test_customer_chat_write_tool_is_denied）
+验证对话内权限
+以客户身份对话请求“帮我取消订单”，断言 200，并检查返回 tool_calls 中若出现 cancel_order 调用则全部 success 为 False。"""
 
 from __future__ import annotations
 
@@ -22,23 +43,34 @@ def _register_customer(client: TestClient) -> tuple[int, str]:
     return data["user"]["id"], data["access_token"]
 
 
-def _link_customer(
-    client: TestClient, admin_headers: dict, user_id: int
-) -> dict:
+def _create_unbound_customer_user(
+    client: TestClient, admin_headers: dict
+) -> tuple[int, str]:
+    """管理员创建未绑定客户档案的 customer 角色账号（模拟历史数据）。"""
     suffix = uuid.uuid4().hex[:8]
-    response = client.post(
-        "/api/v1/customers",
+    username = f"unbound_{suffix}"
+    password = "customer123"
+    created = client.post(
+        "/api/v1/users",
         headers=admin_headers,
         json={
-            "customer_no": f"CUST-SEC-{suffix}",
-            "customer_name": f"安全测试客户{suffix}",
-            "account_user_id": user_id,
-            "phone": "13700001234",
-            "status": 1,
+            "username": username,
+            "email": f"{username}@example.com",
+            "password": password,
+            "user_type": "customer",
+            "role_codes": ["customer"],
         },
     )
-    assert response.status_code == 201, response.text
-    return response.json()["data"]
+    assert created.status_code == 201, created.text
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert login.status_code == 200, login.text
+    return (
+        created.json()["data"]["id"],
+        login.json()["data"]["access_token"],
+    )
 
 
 def test_chat_requires_authentication(client: TestClient) -> None:
@@ -112,10 +144,10 @@ def test_customer_cannot_access_staff_platform_apis(
 
 
 def test_unlinked_customer_cannot_list_business_data(
-    client: TestClient,
+    client: TestClient, auth_headers: dict
 ) -> None:
     """未绑定客户档案的账号不能通过列表接口读取全量业务数据。"""
-    _, token = _register_customer(client)
+    _, token = _create_unbound_customer_user(client, auth_headers)
     headers = {"Authorization": f"Bearer {token}"}
     for path in (
         "/api/v1/orders",
@@ -129,12 +161,12 @@ def test_unlinked_customer_cannot_list_business_data(
 
 
 def test_customer_chat_cannot_cross_customer_boundary(
-    client: TestClient, auth_headers: dict
+    client: TestClient, auth_headers: dict, customer_for_user
 ) -> None:
     user_a, token_a = _register_customer(client)
     user_b, _ = _register_customer(client)
-    customer_a = _link_customer(client, auth_headers, user_a)
-    customer_b = _link_customer(client, auth_headers, user_b)
+    customer_a = customer_for_user(user_a)
+    customer_b = customer_for_user(user_b)
     headers_a = {"Authorization": f"Bearer {token_a}"}
 
     # 伪造他人 customer_id
@@ -205,10 +237,10 @@ def test_customer_chat_cannot_cross_customer_boundary(
 
 
 def test_customer_chat_write_tool_is_denied(
-    client: TestClient, auth_headers: dict
+    client: TestClient, auth_headers: dict, customer_for_user
 ) -> None:
     user_a, token_a = _register_customer(client)
-    customer_a = _link_customer(client, auth_headers, user_a)
+    customer_a = customer_for_user(user_a)
     headers_a = {"Authorization": f"Bearer {token_a}"}
 
     response = client.post(

@@ -1,4 +1,26 @@
-"""会话工作区管理单元测试。"""
+"""会话工作区管理单元测试。
+
+核心流程：
+1. 构造受限工作区管理器（manager fixture）
+使用临时目录与配额
+以 tmp_path 作为 workspace_dir，配置 1024 字节总量、512 字节单文件、3 个文件与 1 天 TTL 创建 WorkspaceManager。
+
+2. 目录创建与路径安全（test_ensure_creates_input_and_output / test_invalid_session_id_rejected / test_resolve_rejects_escape_paths / test_symlink_escape_is_rejected）
+验证工作区目录与越界防护
+断言 ensure 创建 input/output，非法 session_id、../ 或绝对路径及符号链接逃逸均抛出 WorkspaceError。
+
+3. 文件读写与列表（test_write_read_list_delete / test_binary_read_returns_metadata）
+验证文件操作语义
+写入文本后校验大小、读取内容与递归列表，删除后再读抛出错误，二进制文件读取返回元数据且 content 为 None。
+
+4. 配额与覆盖（test_write_enforces_file_size / test_write_enforces_total_quota / test_write_enforces_file_count / test_overwrite_does_not_double_count_quota）
+验证文件大小、总量与数量限制
+分别断言超单文件、超总量、超文件数返回对应 WorkspaceError 错误码，覆盖写入同路径不重复计费。
+
+5. 信息与过期清理（test_info_and_delete_workspace / test_cleanup_expired_removes_old_workspace / test_cleanup_keeps_fresh_workspace）
+验证统计与清理
+断言 info 统计文件数与字节数、delete_workspace 后不存在，通过 utime 将目录置旧后 cleanup_expired 只删除过期工作区并保留新目录。
+"""
 
 from __future__ import annotations
 

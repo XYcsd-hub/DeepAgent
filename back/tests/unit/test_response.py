@@ -1,4 +1,18 @@
-"""统一响应与分页单元测试。"""
+"""统一响应与分页单元测试。
+
+核心流程：
+1. 成功响应（test_ok）
+验证统一成功结构
+调用 ok({"x": 1}) 断言返回 code=0、message=success 与 data。
+
+2. 失败响应（test_fail）
+验证错误码与附加数据
+调用 fail 并传入 ErrorCode.VALIDATION 与 data，断言 code=42200 且 data 原样返回。
+
+3. 分页结果（test_page_result / test_page_result_empty）
+验证分页计算
+构造 10 条数据、total=25、page=2、page_size=10 断言 items、total 与 pages=3，空数据集时 pages=0。
+"""
 
 from __future__ import annotations
 

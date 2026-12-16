@@ -1,4 +1,21 @@
-"""业务规则测试：客户历史、订单状态校验、退款原因与 demo 回退开关。"""
+"""业务规则测试：客户历史、订单状态校验、退款原因与 demo 回退开关。
+
+核心流程：
+1. 客户历史聚合（test_customer_history_includes_conversations）
+验证会话与消息归档
+携带认证头 GET /api/v1/customers/{id}/history，使用 seeded_customer_with_conversation 夹具，断言 conversations 与 messages 非空，session_id 以 pytest-conv- 开头且首条消息内容匹配。
+
+2. 已发货订单修改校验（test_update_shipped_order_rejects_amount_change / test_update_shipped_order_allows_remark）
+验证状态约束
+对 seeded_shipped_order 发送 PUT 修改 total_amount 断言 400 且提示“仅允许修改备注”，再仅修改 remark 断言 200 且值生效。
+
+3. 退款资格规则（test_refund_eligibility_accepts_quality_reason / test_refund_eligibility_rejects_expired_without_quality_reason）
+验证超期与质量问题
+对签收 8 天的订单以 reason=quality 调用 /refunds/eligibility 断言 eligible 为 True、suggested_amount=199.0 且原因含“质量问题”；不带原因再次调用断言 eligible 为 False 且原因含“超过”。
+
+4. demo 回退开关（test_demo_disabled_returns_not_found）
+验证关闭 demo 数据后的查询失败
+monkeypatch 将 settings.allow_demo_data 设为 False，以 admin 执行 get_order 查询不存在订单号，断言 success 为 False 且错误含“不存在”。"""
 
 from __future__ import annotations
 

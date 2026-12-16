@@ -1,4 +1,25 @@
-"""退款 / 投诉 / 工单接口测试（24 表结构）。"""
+"""退款 / 投诉 / 工单接口测试（24 表结构）。
+
+核心流程：
+1. 准备客户与已支付订单（_create_customer / _create_paid_order）
+构建售后测试数据
+通过辅助函数调用 /api/v1/customers 与 /api/v1/orders 创建客户及已支付订单，供退款、投诉、工单用例复用。
+
+2. 退款创建审批与拒绝（test_refund_create_and_approve / test_refund_reject_restores_order）
+验证退款状态流转
+先查询资格断言 eligible，再创建退款断言 pending、金额 100 与关联 payment_id；审批后断言退款与订单状态为 refunded 且重复申请 400；另一用例拒绝退款断言 refund_status=rejected 且订单恢复 paid。
+
+3. 投诉分析与处理（test_complaint_flow）
+验证投诉全流程
+创建物流投诉断言 pending 与 complaint_type=logistics，调用 analyze 断言建议非空，handle 标记 resolved 后查询详情断言 resolution 与 resolved_at 写入。
+
+4. 工单流转与日志统计（test_ticket_flow_and_logs）
+验证工单操作闭环
+创建工单断言 open，依次 assign、status=in_progress、close，查询统计 total≥1，并通过 db_session 断言 TicketLog 至少 4 条、TicketAssignment 恰为 1 条。
+
+5. 客户售后权限隔离（test_customer_after_sales_permissions）
+验证客户自助边界
+注册并绑定客户 A 与另一个客户 B，A 可对自己的订单创建退款、创建自己的工单与投诉；对 B 的订单退款、审批退款、为 B 建工单、关闭工单均 403，冒充 B 创建投诉时 customer_id 被强制为 A。"""
 
 from __future__ import annotations
 
@@ -227,7 +248,9 @@ def test_ticket_flow_and_logs(
     assert assignment_count == 1
 
 
-def test_customer_after_sales_permissions(client: TestClient, auth_headers: dict) -> None:
+def test_customer_after_sales_permissions(
+    client: TestClient, auth_headers: dict, customer_for_user
+) -> None:
     suffix = uuid.uuid4().hex[:8]
 
     def register(name: str) -> tuple[int, str]:
@@ -243,7 +266,7 @@ def test_customer_after_sales_permissions(client: TestClient, auth_headers: dict
         return data["user"]["id"], data["access_token"]
 
     user_a, token_a = register("a")
-    customer_a = _create_customer(client, auth_headers, account_user_id=user_a)
+    customer_a = customer_for_user(user_a)
     order_a = _create_paid_order(client, auth_headers, customer_a["id"])
     customer_b = _create_customer(client, auth_headers)
     order_b = _create_paid_order(client, auth_headers, customer_b["id"])

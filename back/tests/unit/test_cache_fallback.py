@@ -1,4 +1,22 @@
-"""缓存层在 Redis 不可用时的内存降级测试。"""
+"""缓存层在 Redis 不可用时的内存降级测试。
+
+核心流程：
+1. 构造降级缓存（cache fixture）
+禁用 Redis 连接
+通过 monkeypatch 将 get_redis 替换为返回 None，构造带前缀的 CacheRepository 内存降级实例。
+
+2. 字符串与 JSON 操作（test_string_and_json）
+验证内存读写语义
+测试 set/get/exists/ttl 以及 set_json/get_json，删除字符串后断言读取为 None。
+
+3. 哈希、列表与集合（test_hash_list_set）
+验证复合结构操作
+测试 hash_set/hash_get/hash_get_all/hash_delete、max_len 裁剪列表以及 set_add/set_members。
+
+4. 锁与过期（test_lock / test_expiry）
+验证互斥锁与 TTL 过期
+断言锁令牌、重复获取失败、错误令牌释放失败与正确释放成功，并等待 1.1 秒验证 TTL 到期后键消失。
+"""
 
 from __future__ import annotations
 

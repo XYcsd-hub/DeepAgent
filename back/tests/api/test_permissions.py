@@ -1,4 +1,21 @@
-"""RBAC 权限接口测试。"""
+"""RBAC 权限接口测试。
+
+核心流程：
+1. 角色与权限列表（test_admin_lists_roles / test_admin_lists_permissions / test_get_role_permissions）
+验证 RBAC 基础查询
+管理员 GET roles 断言 total=5 且包含五种角色，GET permissions 断言 total≥20，GET admin 角色权限断言包含 system:user:write。
+
+2. 更新角色权限（test_update_role_permissions）
+验证权限变更与校验
+数据库创建临时 Role 后 PUT 其 permissions 为 order:read 与 ticket:read 断言生效，再提交 not:exist 断言 400，finally 删除临时角色。
+
+3. 客户越权拒绝（test_customer_cannot_manage_roles）
+验证角色管理鉴权
+注册普通客户账号并以 Bearer token GET /api/v1/permissions/roles，断言返回 403。
+
+4. 审批接口（test_approvals）
+验证审批列表与批准
+通过 approval_manager.request 创建高风险审批，GET /api/v1/permissions/approvals 断言 total≥1，POST approve 断言 status 为 approved。"""
 
 from __future__ import annotations
 

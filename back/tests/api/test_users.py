@@ -1,4 +1,25 @@
-"""用户身份管理接口测试（认证/RBAC 基础能力）。"""
+"""用户身份管理接口测试（认证/RBAC 基础能力）。
+
+核心流程：
+1. 管理员用户 CRUD（test_admin_user_crud）
+验证创建查询更新重置换删
+通过 _create_user 创建 agent 用户断言角色与激活状态，按关键字查询列表断言 total=1，PUT 修改 status 与角色为 ticket_handler，调用 reset-password 并 DELETE，断言全部 200。
+
+2. 权限与校验规则（test_agent_cannot_list_users / test_create_user_rejects_duplicate_username / test_create_user_rejects_duplicate_email / test_create_user_rejects_unknown_role / test_create_user_rejects_invalid_user_type / test_create_user_requires_role_codes / test_update_user_rejects_duplicate_email / test_update_user_rejects_empty_role_codes / test_agent_cannot_create_or_delete_users）
+验证接口校验与鉴权
+agent 登录后访问用户列表、创建与删除用户均 403；重复用户名/邮箱返回 409，未知角色返回 400 含“角色不存在”，非法 user_type 或缺少/空 role_codes 返回 422。
+
+3. 多角色权限合并与筛选（test_multi_role_user_merges_permissions / test_list_users_filters_by_role_and_status）
+验证 RBAC 组合与过滤
+分别创建仅 agent、仅 ticket_handler 与双角色用户断言双角色权限为并集；按 role=supervisor 与 status=0 过滤列表断言各命中对应唯一用户。
+
+4. 列表 N+1 查询检查（test_list_users_query_count_is_constant）
+验证查询次数恒定
+创建 5 个用户并通过 SQLAlchemy 事件记录查询 SQL，GET /api/v1/users 分页查询后断言 total=5、user_roles 相关 SQL ≤4 且 role_permissions 相关 SQL ≤2。
+
+5. 删除与重置密码保护（test_delete_self_forbidden / test_delete_user_with_conversation_returns_conflict / test_reset_password_generated_password_can_login）
+验证危险操作约束
+管理员删除自己返回 400，删除存在会话的用户返回 409 含“关联业务数据”；重置密码返回至少 6 位新密码且可用于登录。"""
 
 from __future__ import annotations
 

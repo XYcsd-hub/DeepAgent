@@ -1,4 +1,25 @@
-"""订单 / 支付 / 物流接口测试（24 表结构）。"""
+"""订单 / 支付 / 物流接口测试（24 表结构）。
+
+核心流程：
+1. 创建带明细与支付的订单（test_create_order_with_items_and_payment）
+验证订单创建与查询
+创建客户后 POST /orders 传入两件商品与支付信息，断言状态、金额、明细小计与 payments；再按订单号查询列表、详情及 timeline 断言数据一致。
+
+2. 更新与取消订单（test_update_and_cancel_order）
+验证订单修改流转
+创建订单后 PUT /orders/{id} 修改状态、地址与商品明细，断言小计更新为 30.0，随后 POST /orders/{id}/cancel 断言状态变为 cancelled。
+
+3. 物流列表追踪与异常上报（test_logistics_list_track_and_report）
+验证物流操作
+创建订单并通过 LogisticsService.create_logistics 生成在途物流，查询列表、详情与按单号追踪断言 events 非空，再 report-issue 上报 delay 断言 shipping_status=delayed 且 is_abnormal 为 True。
+
+4. 订单与物流数据隔离（test_order_and_logistics_data_isolation）
+验证客户数据隔离
+注册并绑定两个客户账号，以 A 的 token 查询订单列表只能看到自己的订单，访问 B 的订单返回 403，物流列表为空且追踪 B 的物流单号返回 403。
+
+5. 客户只读限制（test_customer_cannot_write_orders_or_logistics）
+验证客户写操作被拒
+注册 customer 账号并以管理员先建好客户、订单与物流，再以客户 token 调用创建订单、取消订单与上报物流异常，断言均返回 403。"""
 
 from __future__ import annotations
 
@@ -197,7 +218,7 @@ def test_logistics_list_track_and_report(
 
 
 def test_order_and_logistics_data_isolation(
-    client: TestClient, auth_headers: dict
+    client: TestClient, auth_headers: dict, customer_for_user
 ) -> None:
     suffix = uuid.uuid4().hex[:8]
 
@@ -216,8 +237,8 @@ def test_order_and_logistics_data_isolation(
 
     user_a, token_a = register("a")
     user_b, _ = register("b")
-    customer_a = _create_customer(client, auth_headers, account_user_id=user_a)
-    customer_b = _create_customer(client, auth_headers, account_user_id=user_b)
+    customer_a = customer_for_user(user_a)
+    customer_b = customer_for_user(user_b)
     order_a = _create_order(client, auth_headers, customer_a["id"])
     order_b = _create_order(client, auth_headers, customer_b["id"])
     logistics_b = _create_logistics(order_b["id"])

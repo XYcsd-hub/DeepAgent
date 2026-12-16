@@ -346,6 +346,10 @@ function rolesForPath(path) {
   }
   if (value.startsWith('permission/approvals')) return ['admin', 'supervisor']
   if (value.endsWith('/approval')) return ['admin', 'supervisor', 'agent']
+  // 知识库只读页面开放给 customer（后端 customer 角色具备 knowledge:read）
+  if (value === 'knowledge' || value === 'knowledge/retrieval') {
+    return [...STAFF_ROLES, 'customer']
+  }
   // 客户可自助查看自己的订单/退款/投诉/工单
   if (
     ['orders', 'refunds', 'complaints', 'tickets'].some(

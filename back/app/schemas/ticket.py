@@ -5,6 +5,26 @@ description、ticket_type、priority、status、source、assignee_id、created_b
 resolved_at、closed_at、created_at、updated_at。
 旧字段 category/creator_id/tags/sla_due_at 已移除；分配与状态变更记录写入
 ticket_assignments / ticket_logs。
+
+本模块定义工单创建/更新/输出模型，以及分配、状态流转、升级、关闭、日志、
+分类与统计等接口模型。
+
+核心流程：
+1. 工单创建与更新（TicketCreate / TicketUpdate）
+接收工单写入参数
+TicketCreate 约束 ticket_type、status（默认 open）、source（默认 manual）及关联 ID，通过 _check_priority 与 _check_status 校验 priority 属于 TicketPriority.ALL、status 属于 TicketStatus.ALL；TicketUpdate 字段可选且仅在提供时校验。
+
+2. 工单输出模型（TicketOut / TicketLogOut）
+序列化工单与日志
+均开启 from_attributes；TicketOut 输出 ticket_no、客户/订单/会话关联、标题描述、类型、优先级、状态、来源、受理人与时间字段；TicketLogOut 输出操作类型、新旧状态与操作内容。
+
+3. 操作请求模型（TicketAssignRequest / TicketStatusRequest / TicketEscalateRequest / TicketCloseRequest / TicketLogCreate）
+承载工单操作
+分配要求 assignee_id 大于 0；状态流转要求目标 status 合法；升级要求 reason 非空并校验 priority；关闭可填 resolution 与 remark；追加记录要求 operation_content 非空（1~2000 字符）。
+
+4. 操作结果与统计模型（TicketActionResponse / TicketClassifyResponse / TicketStatsOut）
+返回处理结果
+TicketActionResponse 返回 ticket_id、ticket_no、status、assignee_id 与 message；TicketClassifyResponse 返回分类结果、优先级、置信度与命中关键词；TicketStatsOut 按状态/优先级统计并汇总今日创建、平均处理时长与开闭数量。
 """
 
 from __future__ import annotations

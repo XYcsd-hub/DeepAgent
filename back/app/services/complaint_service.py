@@ -3,6 +3,29 @@
 严格使用 24 表字段：complaint_no、customer_id、order_id、ticket_id、
 complaint_type、complaint_content、severity、status、handler_id、resolution、
 resolved_at。分析结果只在接口响应中返回，不写入数据库。
+
+核心功能：
+1. 投诉查询：分页筛选、按 ID/编号查询，以及聚合关联工单、分配记录与处理日志的进度追踪。
+2. 投诉创建与更新：校验客户/订单归属，自动生成投诉编号并推断问题分类与严重程度。
+3. 投诉分析：基于关键词规则推断分类、情绪、严重程度与处理建议，可选叠加 LLM 增强。
+4. 处理方案与处理：生成方案（含知识库检索降级），登记处理结果并更新状态。
+
+核心流程：
+1. 投诉查询与进度追踪（ComplaintService.list_complaints / get_complaint / get_tracking）
+读取投诉与工单进度
+按状态、类型、严重程度、客户、登录用户与关键字过滤投诉；追踪接口加载关联工单、分配记录与处理日志并汇总 progress 摘要。
+
+2. 投诉创建与更新（ComplaintService.create_complaint / update_complaint / _generate_complaint_no）
+写入投诉记录
+普通客户强制绑定本人客户档案，校验客户与订单归属，按规则推断并归一化分类与严重程度，生成 CP 前缀投诉编号后保存。
+
+3. 投诉分析（ComplaintService.analyze / _analyze_text / _business_context）
+规则与 LLM 增强分析
+通过关键词规则推断分类、情绪、严重程度与处理建议，结合订单/物流/退款业务上下文，可选调用 llm_manager 增强，并将分类与严重程度回写投诉。
+
+4. 处理方案与处理（ComplaintService.generate_solution / handle）
+输出方案并登记结果
+generate_solution 结合规则分析与 knowledge_service 检索（失败降级）生成方案文本且不写库；handle 校验目标状态后写入 resolution、handler_id 与 resolved_at。
 """
 
 from __future__ import annotations
@@ -38,6 +61,7 @@ from app.schemas.complaint import (
 )
 from app.schemas.ticket import TicketLogOut, TicketOut
 
+# 各投诉分类对应的关键词，用于规则推断问题类型
 _CATEGORY_KEYWORDS: dict[str, list[str]] = {
     "logistics": ["物流", "快递", "运输", "发货", "签收", "派送", "包裹", "运单", "丢件", "延误"],
     "refund": ["退款", "退钱", "退货", "取消订单", "未退款", "退款失败"],
@@ -47,6 +71,7 @@ _CATEGORY_KEYWORDS: dict[str, list[str]] = {
     "payment": ["支付", "扣款", "付款", "重复扣款", "账单", "到账"],
 }
 
+# 投诉分类编码到中文名称的映射
 _CATEGORY_LABELS = {
     "logistics": "物流问题",
     "refund": "退款问题",
@@ -57,6 +82,7 @@ _CATEGORY_LABELS = {
     "other": "其他问题",
 }
 
+# 工单状态编码到中文名称的映射
 _TICKET_STATUS_LABELS = {
     "open": "待处理",
     "assigned": "已分配",
@@ -67,6 +93,7 @@ _TICKET_STATUS_LABELS = {
     "closed": "已关闭",
 }
 
+# 中文分类别名到标准分类编码的映射
 _CATEGORY_ALIASES = {
     "物流": "logistics",
     "物流问题": "logistics",
@@ -89,14 +116,19 @@ _CATEGORY_ALIASES = {
     "其他问题": "other",
 }
 
+# 负面情绪关键词列表
 _NEGATIVE_WORDS = [
     "差", "垃圾", "愤怒", "失望", "投诉", "欺骗", "恶心", "气", "敷衍",
     "恶劣", "严重", "离谱", "无语", "太慢", "没人",
 ]
+# 正面情绪关键词列表
 _POSITIVE_WORDS = ["感谢", "满意", "表扬", "很好", "不错", "点赞", "耐心"]
+# 紧急程度关键词（命中即判为 urgent）
 _URGENT_WORDS = ["起诉", "315", "曝光", "媒体", "律师", "人身", "威胁", "诈骗", "报警"]
+# 高严重程度关键词
 _HIGH_WORDS = ["投诉", "严重", "多次", "一直", "无人", "丢件", "破损", "欺诈"]
 
+# 各分类的默认处理建议
 _SUGGESTIONS: dict[str, list[str]] = {
     "logistics": [
         "联系承运商核实最新物流轨迹",
@@ -135,24 +167,29 @@ _SUGGESTIONS: dict[str, list[str]] = {
     ],
 }
 
+# 投诉处理时允许写入的状态集合
 _VALID_HANDLE_STATUS = ("pending", "processing", "resolved", "closed")
 
 
+# 投诉数据访问仓库
 class ComplaintRepository(BaseRepository[Complaint]):
     """投诉数据访问。"""
 
     model = Complaint
 
 
+# 投诉业务服务
 class ComplaintService:
     """投诉业务逻辑。"""
 
+    # 初始化投诉服务，保存数据库会话与仓库
     def __init__(self, db: Session) -> None:
         """初始化投诉服务。"""
         self.db = db
         self.repo = ComplaintRepository(db)
 
     # ------------------------------------------------------------------ 查询
+    # 分页查询投诉记录，支持多条件筛选与关键字搜索
     def list_complaints(
         self,
         *,
@@ -178,10 +215,12 @@ class ComplaintService:
             conditions.append(Complaint.severity == severity)
         if customer_id is not None:
             conditions.append(Complaint.customer_id == customer_id)
+        # 按登录用户过滤时需关联客户表
         if user_id is not None:
             stmt = stmt.join(Customer, Customer.id == Complaint.customer_id)
             count_stmt = count_stmt.join(Customer, Customer.id == Complaint.customer_id)
             conditions.append(Customer.account_user_id == user_id)
+        # 关键字模糊匹配投诉编号或投诉内容
         if keyword:
             pattern = f"%{keyword.strip()}%"
             conditions.append(
@@ -201,10 +240,12 @@ class ComplaintService:
         )
         return self.db.execute(stmt).scalars().all(), total
 
+    # 按 ID 获取投诉记录，不存在时抛出 404
     def get_complaint(self, complaint_id: int) -> Complaint:
         """按 ID 获取投诉记录。"""
         return self.repo.get_or_404(complaint_id, f"投诉不存在: {complaint_id}")
 
+    # 按投诉编号获取记录
     def get_complaint_by_no(self, complaint_no: str) -> Complaint:
         """按投诉编号获取记录，供工具复用。"""
         complaint = self.db.execute(
@@ -214,6 +255,7 @@ class ComplaintService:
             raise NotFoundError(f"投诉不存在: {complaint_no}")
         return complaint
 
+    # 获取投诉处理进度（含关联工单、分配与日志）
     def get_tracking(self, complaint_id: int) -> ComplaintTrackingOut:
         """返回投诉、关联工单、分配记录、处理日志与进度摘要。"""
         from app.schemas.complaint import ComplaintOut
@@ -223,6 +265,7 @@ class ComplaintService:
         ticket = None
         assignments: list[dict] = []
         logs = []
+        # 投诉已关联工单时，加载工单、日志与分配记录
         if complaint.ticket_id is not None:
             ticket_service = TicketService(self.db)
             ticket = ticket_service.get_ticket(complaint.ticket_id)
@@ -239,6 +282,7 @@ class ComplaintService:
                 for item in ticket_service.get_assignments(ticket.id)
             ]
 
+        # 有工单时以工单进度为准，否则按投诉自身状态汇总
         if ticket is not None:
             progress = {
                 "status": ticket.status,
@@ -266,6 +310,7 @@ class ComplaintService:
             progress=progress,
         )
 
+    # 生成投诉处理方案（规则分析 + 知识库检索）
     def generate_solution(self, complaint_id: int) -> ComplaintSolutionResponse:
         """生成处理方案：规则分析 + 知识库检索（失败时降级），不写库。"""
         complaint = self.get_complaint(complaint_id)
@@ -284,6 +329,7 @@ class ComplaintService:
                 if isinstance(search_result, dict)
                 else search_result
             )
+            # 知识库降级时不使用检索结果
             if isinstance(search_result, dict) and search_result.get("degraded"):
                 hits = []
             for hit in hits or []:
@@ -299,6 +345,7 @@ class ComplaintService:
         except Exception:  # pragma: no cover - 依赖 Milvus/知识库环境
             knowledge_refs = []
 
+        # 拼接文字版处理方案
         suggestions = list(result["suggestions"])
         lines = [
             f"投诉编号：{complaint.complaint_no}",
@@ -324,6 +371,7 @@ class ComplaintService:
         )
 
     # ------------------------------------------------------------------ 写入
+    # 创建投诉记录
     def create_complaint(
         self, payload: ComplaintCreate, actor: User | None = None
     ) -> Complaint:
@@ -332,6 +380,7 @@ class ComplaintService:
         customer 角色只能以自己的客户档案创建投诉，请求体中的 customer_id 会被覆盖。
         """
         customer_id = payload.customer_id
+        # 普通客户角色强制绑定到本人客户档案
         if actor is not None:
             from app.services.customer_service import CustomerService
 
@@ -348,6 +397,7 @@ class ComplaintService:
         if customer is None:
             raise NotFoundError(f"客户不存在: {customer_id}")
 
+        # 指定订单时校验订单存在且归属于该客户
         if payload.order_id is not None:
             order = self.db.get(Order, payload.order_id)
             if order is None:
@@ -355,6 +405,7 @@ class ComplaintService:
             if order.customer_id != customer.id:
                 raise BusinessError("订单不属于该客户")
 
+        # 未显式提供分类/严重程度时，按投诉内容规则推断
         complaint_type = self._normalize_category(
             (payload.complaint_type or "").strip()
         ) or self._infer_category(payload.complaint_content)
@@ -376,10 +427,12 @@ class ComplaintService:
         self.db.refresh(complaint)
         return complaint
 
+    # 更新投诉信息
     def update_complaint(self, complaint_id: int, payload: ComplaintUpdate) -> Complaint:
         """更新投诉信息。"""
         complaint = self.get_complaint(complaint_id)
         data = payload.model_dump(exclude_unset=True)
+        # 分类字段归一化为标准编码
         if data.get("complaint_type"):
             data["complaint_type"] = (
                 self._normalize_category(str(data["complaint_type"])) or "other"
@@ -392,6 +445,7 @@ class ComplaintService:
         return complaint
 
     # ------------------------------------------------------------------ 分析
+    # 分析投诉原因并更新分类/状态
     def analyze(self, complaint_id: int) -> ComplaintAnalyzeResponse:
         """分析投诉原因：分类、情绪、严重程度与处理建议（不落库分析结果）。"""
         complaint = self.get_complaint(complaint_id)
@@ -399,6 +453,7 @@ class ComplaintService:
             complaint.complaint_content, self._business_context(complaint)
         )
 
+        # 将分析得到的分类与严重程度回写投诉，并推进待处理状态
         complaint.complaint_type = result["category"]
         complaint.severity = result["severity"]
         if complaint.status == "pending":
@@ -421,12 +476,14 @@ class ComplaintService:
             analyzed_at=datetime.now(timezone.utc),
         )
 
+    # 处理投诉：登记处理结果并变更状态
     def handle(
         self, complaint_id: int, payload: ComplaintHandleRequest, handler: User | None = None
     ) -> ComplaintHandleResponse:
         """处理投诉：写入 resolution 并更新状态。"""
         complaint = self.get_complaint(complaint_id)
         status = (payload.status or "resolved").strip()
+        # 校验目标状态是否合法
         if status not in _VALID_HANDLE_STATUS:
             raise BusinessError(
                 f"投诉状态不合法，可选: {', '.join(_VALID_HANDLE_STATUS)}"
@@ -435,6 +492,7 @@ class ComplaintService:
         complaint.resolution = payload.resolution
         complaint.status = status
         complaint.handler_id = payload.handler_id or (handler.id if handler else None)
+        # 解决/关闭时记录处理完成时间
         if status in ("resolved", "closed") and complaint.resolved_at is None:
             complaint.resolved_at = datetime.now(timezone.utc)
         self.db.commit()
@@ -448,6 +506,7 @@ class ComplaintService:
         )
 
     # ------------------------------------------------------------------ 规则分析
+    # 汇总投诉关联的业务上下文（订单/物流/退款状态）
     def _business_context(self, complaint: Complaint) -> list[str]:
         """汇总投诉关联订单/物流/退款状态，供分析与方案生成使用。"""
         if complaint.order_id is None:
@@ -456,11 +515,13 @@ class ComplaintService:
         if order is None:
             return []
         parts = [f"订单状态 {order.order_status}"]
+        # 查询订单对应的物流状态
         logistics = self.db.execute(
             select(Logistics).where(Logistics.order_id == order.id)
         ).scalar_one_or_none()
         if logistics is not None:
             parts.append(f"物流状态 {logistics.shipping_status}")
+        # 查询订单历史退款记录
         refunds = list(
             self.db.execute(
                 select(Refund).where(Refund.order_id == order.id).order_by(Refund.id)
@@ -474,11 +535,13 @@ class ComplaintService:
             )
         return parts
 
+    # 对投诉文本做规则分析，并可选叠加 LLM 结果
     def _analyze_text(
         self, text: str, business_context: list[str] | None = None
     ) -> dict[str, Any]:
         """规则分析文本，必要时叠加 LLM 增强。"""
         content = (text or "").strip()
+        # 先用关键词规则推断分类、情绪、严重程度与关键词
         category = self._infer_category(content)
         sentiment = self._infer_sentiment(content)
         severity = self._infer_severity(content)
@@ -487,6 +550,7 @@ class ComplaintService:
         confidence = 0.7
         llm_used = False
 
+        # 紧急投诉优先插入升级建议，并按命中情况调整置信度
         if severity == "urgent" and "升级为紧急工单并通知主管" not in suggestions:
             suggestions.insert(0, "升级为紧急工单并通知主管")
         if category != "other":
@@ -494,6 +558,7 @@ class ComplaintService:
         if severity in ("high", "urgent"):
             confidence += 0.05
 
+        # 尝试调用 LLM 增强分析；返回为空表示降级为纯规则结果
         llm_result = self._try_llm_analyze(content, business_context)
         if llm_result:
             llm_used = True
@@ -523,6 +588,7 @@ class ComplaintService:
                     suggestions.append(item.strip())
             confidence = max(confidence, 0.85)
 
+        # 生成摘要并在有业务上下文时一并补充
         summary = content[:60] + ("..." if len(content) > 60 else "")
         if business_context:
             context_text = "；".join(business_context)
@@ -540,6 +606,7 @@ class ComplaintService:
             "llm_used": llm_used,
         }
 
+    # 按关键词命中数推断投诉分类
     def _infer_category(self, text: str) -> str:
         scores: dict[str, int] = {}
         for category, words in _CATEGORY_KEYWORDS.items():
@@ -550,6 +617,7 @@ class ComplaintService:
             return "other"
         return max(scores, key=scores.get)
 
+    # 把分类名称或别名归一化为标准编码
     def _normalize_category(self, category: str) -> str:
         if not category:
             return ""
@@ -557,6 +625,7 @@ class ComplaintService:
             return category
         return _CATEGORY_ALIASES.get(category, "")
 
+    # 根据正负面关键词判断情绪倾向
     def _infer_sentiment(self, text: str) -> str:
         negative = sum(1 for word in _NEGATIVE_WORDS if word in text)
         positive = sum(1 for word in _POSITIVE_WORDS if word in text)
@@ -566,6 +635,7 @@ class ComplaintService:
             return "negative"
         return "neutral"
 
+    # 根据关键词与文本长度推断严重程度
     def _infer_severity(self, text: str) -> str:
         if any(word in text for word in _URGENT_WORDS):
             return "urgent"
@@ -577,6 +647,7 @@ class ComplaintService:
             return "low"
         return "normal"
 
+    # 提取投诉文本中命中的关键词（最多 10 个）
     def _extract_keywords(self, text: str) -> list[str]:
         hits: list[str] = []
         for words in _CATEGORY_KEYWORDS.values():
@@ -588,6 +659,7 @@ class ComplaintService:
                 hits.append(word)
         return hits[:10]
 
+    # 尝试用 LLM 做投诉分析（不可用时返回空字典）
     def _try_llm_analyze(
         self, text: str, business_context: list[str] | None = None
     ) -> dict[str, Any]:
@@ -595,6 +667,7 @@ class ComplaintService:
         try:
             from app.core.config import settings
 
+            # mock 提供方不调用真实模型
             if settings.llm_provider == "mock":
                 return {}
             from app.llm.llm_manager import llm_manager
@@ -625,9 +698,11 @@ class ComplaintService:
             return {}
 
     # ------------------------------------------------------------------ 内部
+    # 生成唯一投诉编号
     def _generate_complaint_no(self) -> str:
         """生成投诉编号：CP + 时间戳 + 随机后缀。"""
         now = datetime.now(timezone.utc)
+        # 最多重试 5 次，冲突时回退到 uuid 后缀
         for _ in range(5):
             candidate = f"CP{now:%Y%m%d%H%M%S}{random.randint(0, 999):03d}"
             if self.repo.get_by(complaint_no=candidate) is None:

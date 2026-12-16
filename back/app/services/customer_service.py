@@ -4,6 +4,27 @@
 - 客户主档只写 customers 的字段；
 - 会员等级、积分、成长值、有效期写入 customer_memberships；
 - 登录用户与客户的关联使用 customers.account_user_id。
+
+核心流程：
+1. 客户查询（CustomerService.list_customers / to_out / to_out_many）
+读取客户档案
+按姓名/手机号/编号/邮箱、会员等级与关联账号过滤分页查询，并将客户与 CustomerMembership 会员信息组装为输出模型。
+
+2. 客户写入（CustomerService.create_customer / update_customer / delete_customer）
+维护客户资料
+校验客户编号与关联账号唯一性，生成客户编号并写入会员信息；删除前检查订单、退款、投诉、工单关联数据。
+
+3. 账号档案绑定（CustomerService.ensure_account_profile / backfill_account_profiles）
+保障客户归属
+按 account_user_id 查找或创建客户档案，并为具备 customer 角色且未绑定档案的非员工账号批量补建。
+
+4. 历史数据聚合（CustomerService.get_history）
+汇总客户视图
+聚合客户最近订单、工单、退款、投诉、会话与消息，返回 CustomerHistoryOut。
+
+5. 访问权限校验（CustomerService.get_customer_id_for_user / assert_customer_access）
+限制客户越权
+customer 角色通过 account_user_id 解析自身客户 ID，仅允许访问本人客户数据，未绑定档案时拒绝访问。
 """
 
 from __future__ import annotations
@@ -26,8 +47,10 @@ from app.database.postgres.models import (
     Message,
     Order,
     Refund,
+    Role,
     Ticket,
     User,
+    UserRole,
 )
 from app.database.postgres.repositories.base import BaseRepository
 from app.dependencies import user_roles
@@ -181,6 +204,72 @@ class CustomerService:
         )
 
     # ------------------------------------------------------------------ 写入
+    def ensure_account_profile(
+        self, user: User, *, source: str = "self_register"
+    ) -> Customer:
+        """确保账号存在绑定的客户档案（不提交事务）。"""
+        existing = self.db.execute(
+            select(Customer).where(Customer.account_user_id == user.id).limit(1)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+        customer = Customer(
+            account_user_id=user.id,
+            customer_no=self._generate_customer_no(),
+            customer_name=(user.username or "").strip() or f"客户{user.id}",
+            email=user.email,
+            phone=user.phone,
+            customer_source=source,
+            status=1,
+        )
+        self.db.add(customer)
+        self.db.flush()
+        return customer
+
+    def backfill_account_profiles(
+        self, *, dry_run: bool = False
+    ) -> list[dict[str, Any]]:
+        """为 customer 角色且未绑定档案的非员工账号补建客户档案。"""
+        customer_role_users = (
+            select(UserRole.user_id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(Role.role_code == Roles.CUSTOMER)
+        )
+        staff_role_users = (
+            select(UserRole.user_id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(Role.role_code.in_(Roles.STAFF))
+        )
+        bound_users = select(Customer.account_user_id).where(
+            Customer.account_user_id.is_not(None)
+        )
+        users = list(
+            self.db.execute(
+                select(User)
+                .where(
+                    User.id.in_(customer_role_users),
+                    User.id.not_in(staff_role_users),
+                    User.id.not_in(bound_users),
+                )
+                .order_by(User.id)
+            ).scalars()
+        )
+        results: list[dict[str, Any]] = []
+        for user in users:
+            results.append(
+                {
+                    "user_id": user.id,
+                    "username": user.username,
+                    "email": user.email,
+                }
+            )
+            if not dry_run:
+                self.ensure_account_profile(user, source="backfill")
+        if not dry_run and users:
+            self.db.commit()
+        return results
+
     def create_customer(self, payload: CustomerCreate) -> Customer:
         """创建客户，客户编号为空时自动生成；可选同时创建会员信息。"""
         data = payload.model_dump()

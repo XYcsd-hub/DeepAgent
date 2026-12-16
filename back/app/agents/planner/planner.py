@@ -1,4 +1,30 @@
-"""任务规划器：关键词规则 + LLM 兜底，把客户诉求拆解为 2~4 个可执行步骤。"""
+"""
+任务规划器：关键词规则 + LLM 兜底，把客户诉求拆解为 2~4 个可执行步骤。
+
+核心流程：
+1. 意图识别（detect_intent）
+识别用户需求
+根据关键词、强意图规则和关键词得分，判断用户属于哪种业务场景。
+例如：订单查询、退款、物流、投诉、会员、政策咨询。
+
+2. 规则规划（rule_plan）
+生成预设计划
+根据识别出的业务意图，调用对应的规则计划构造方法。
+例如：退款请求进入 _refund_plan()，物流请求进入 _logistics_plan()。
+
+3. LLM 规划（plan / _from_llm）
+模型增强
+将用户请求、上下文和 Agent 能力清单交给大模型，让模型生成任务计划，再校验 Agent、工具和步骤是否合法。
+模型规划失败或结果不合法时，回退到规则计划。
+
+4. 技能匹配（skill_manager.match）
+匹配专业技能
+根据用户诉求和意图，从技能库中匹配相关 Skill，并将匹配结果写入上下文，供后续回答阶段使用。
+
+5. 计划数据组织（Plan / PlanStep）
+统一计划结构
+将规划结果转换为统一的数据结构，记录任务步骤、执行 Agent、工具、操作类型和依赖关系，交给 Executor。
+"""
 
 from __future__ import annotations
 
@@ -101,13 +127,17 @@ _TICKET_NO_RE = re.compile(r"\b(TK\d{8,})\b", re.IGNORECASE)
 _REFUND_NO_RE = re.compile(r"\b(RF\d{8,})\b", re.IGNORECASE)
 
 
+# 任务规划器：按规则或 LLM 将客户诉求拆解为可执行步骤
 class Planner:
     """任务规划器。"""
 
+    # ------------------------------------------------------------------ 初始化
+    # 初始化规划器，use_llm 控制是否启用 LLM 规划
     def __init__(self, use_llm: bool = True) -> None:
         self.use_llm = use_llm
 
     # ------------------------------------------------------------------ 意图
+    # 识别客户意图：政策咨询优先，其次强业务规则，最后关键词打分兜底
     def detect_intent(self, query: str) -> str:
         """识别意图：政策咨询优先，其次强业务规则，最后关键词打分兜底。"""
         text = query or ""
@@ -129,17 +159,21 @@ class Planner:
                 scores[intent] = score
         if not scores:
             return "general"
+        # 得分并列时按 _PRIORITY 中的先后顺序裁决（索引越小优先级越高）
         return max(scores, key=lambda intent: (scores[intent], -_PRIORITY.index(intent)))
 
+    # 获取意图对应的中文标签
     def intent_label(self, intent: str) -> str:
         """意图中文标签。"""
         return _INTENT_LABELS.get(intent, intent)
 
+    # 判断文本是否命中任一关键词
     @staticmethod
     def _match(query: str, words: tuple[str, ...]) -> bool:
         return any(word in query for word in words)
 
     # ------------------------------------------------------------------ 规则计划
+    # 基于关键词规则生成执行计划（工单号/退款单号命中时走专门的查询流程）
     def rule_plan(self, query: str, context: dict[str, Any] | None = None) -> Plan:
         """基于关键词规则生成计划。"""
         context = context or {}
@@ -154,6 +188,7 @@ class Planner:
             intent = "payment_refund"
             steps = self._refund_query_plan(query, context)
         else:
+            # 按识别出的意图选择对应的规则计划构造器，未匹配时使用综合兜底计划
             builder = {
                 "order_inquiry": self._order_plan,
                 "payment_refund": self._refund_plan,
@@ -185,6 +220,7 @@ class Planner:
         return plan
 
     # -- 各意图规则 ---------------------------------------------------------
+    # 订单查询/修改/取消的规则计划
     def _order_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         steps = [
             PlanStep(
@@ -240,6 +276,7 @@ class Planner:
         )
         return steps
 
+    # 退款资格判断、退款申请与进度查询的规则计划
     def _refund_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         steps = [
             PlanStep(
@@ -292,6 +329,7 @@ class Planner:
         )
         return steps
 
+    # 物流查询、异常上报与投诉跟进的规则计划
     def _logistics_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         steps = [
             PlanStep(
@@ -336,6 +374,7 @@ class Planner:
         )
         return steps
 
+    # 投诉分析、处理方案生成与工单创建的规则计划
     def _complaint_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         return [
             PlanStep(
@@ -371,6 +410,7 @@ class Planner:
             ),
         ]
 
+    # 政策与常见问题检索的规则计划
     def _knowledge_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         return [
             PlanStep(
@@ -390,6 +430,7 @@ class Planner:
             ),
         ]
 
+    # 客户资料与会员信息查询/更新的规则计划
     def _account_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         steps = [
             PlanStep(
@@ -421,9 +462,11 @@ class Planner:
             )
         return steps
 
+    # 综合咨询的兜底规则计划（复用知识检索流程）
     def _general_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         return self._knowledge_plan(query, context)
 
+    # 已知工单号时的查询与流转规则计划
     def _ticket_query_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         """已知工单号：查询工单，并按需分配/更新/关闭。"""
         steps = [
@@ -481,6 +524,7 @@ class Planner:
             )
         return steps
 
+    # 已知退款单号时的退款进度查询规则计划
     def _refund_query_plan(self, query: str, context: dict[str, Any]) -> list[PlanStep]:
         """已知退款单号：直接查询退款进度。"""
         return [
@@ -502,6 +546,7 @@ class Planner:
         ]
 
     # ------------------------------------------------------------------ LLM 计划
+    # 生成执行计划：优先规则计划，开启 LLM 且非 mock 模式时尝试模型增强
     async def plan(
         self,
         query: str,
@@ -517,6 +562,7 @@ class Planner:
         try:
             from app.harness.skill_manager.skill_manager import skill_manager
 
+            # 匹配技能库中的技能，并按当前 Agent 配置过滤可用技能
             matches = skill_manager.match(query, intent=intent, top_k=3)
             allowed_skills = (
                 (context.get("agent_config") or {}).get("skills") or []
@@ -538,11 +584,13 @@ class Planner:
         caller_context["skill_matches"] = context.get("skill_matches") or []
         fallback = self.rule_plan(query, context)
         use_llm = self.use_llm if use_llm is None else use_llm
+        # 未启用 LLM 或处于 mock 模式时，直接使用规则计划
         if not use_llm or str(getattr(settings, "llm_provider", "mock")) == "mock":
             return fallback
         try:
             agents = self._agent_specs()
             prompt = build_plan_prompt(query, context, agents)
+            # 在线程池中调用同步的 LLM 接口，避免阻塞事件循环
             payload = await asyncio.to_thread(
                 llm_manager.chat_json,
                 [
@@ -557,6 +605,7 @@ class Planner:
             logger.warning("LLM 规划失败，使用规则计划: %s", exc)
         return fallback
 
+    # 解析并校验 LLM 返回的计划 JSON，非法时返回 None 由规则计划兜底
     def _from_llm(
         self, payload: dict[str, Any], intent: str, fallback: Plan
     ) -> Plan | None:
@@ -575,9 +624,11 @@ class Planner:
             spec = agent_specs.get(agent_name)
             if spec is None:
                 return None
+            # 只保留该子 Agent 声明支持的工具，未指定时默认使用其第一个工具
             tools = [str(tool) for tool in (item.get("tools") or []) if str(tool) in spec["tools"]]
             if not tools:
                 tools = list(spec["tools"][:1])
+            # 未显式声明依赖时，默认依赖上一步（第一步无依赖）
             default_depends = [index - 1] if index > 1 else []
             raw_depends = item.get("depends_on") or default_depends
             steps.append(
@@ -601,6 +652,7 @@ class Planner:
             source="llm",
         )
 
+    # 读取已注册子 Agent 的能力清单（延迟导入，避免模块间循环依赖）
     @staticmethod
     def _agent_specs() -> list[dict[str, Any]]:
         """读取已注册子 Agent 的能力清单（延迟导入避免循环）。"""
@@ -613,6 +665,7 @@ class Planner:
             return []
 
 
+# 全局默认规划器单例
 planner = Planner()
 
 __all__ = ["Planner", "planner", "INTENT_KEYWORDS"]

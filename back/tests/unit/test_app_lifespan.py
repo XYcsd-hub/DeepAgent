@@ -1,4 +1,18 @@
-"""应用生命周期测试：启动/关闭时回收残留沙箱容器。"""
+"""应用生命周期测试：启动/关闭时回收残留沙箱容器。
+
+核心流程：
+1. 替换外部依赖（monkeypatch）
+隔离启动副作用
+使用 monkeypatch 将日志、数据库、Redis、Milvus 初始化与关闭函数替换为空实现，避免真实连接。
+
+2. 注入沙箱清理桩（SimpleNamespace）
+记录清理回调时机
+将 main_module.sandbox_manager 替换为带 cleanup_orphans 的假对象，调用时向 events 追加 cleanup。
+
+3. 运行生命周期（asyncio.run / lifespan）
+验证启动与关闭均清理
+在 lifespan 上下文内追加 running 事件，结束后断言事件序列为 cleanup、running、cleanup。
+"""
 
 from __future__ import annotations
 

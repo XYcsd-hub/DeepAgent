@@ -1,4 +1,22 @@
-"""配置管理单元测试。"""
+"""配置管理单元测试。
+
+核心流程：
+1. 清理数据库环境变量（_clear_database_env）
+隔离外部配置
+autouse 夹具通过 monkeypatch 删除 DATABASE_URL、PG_URL、POSTGRES_* 与 ALLOW_DEMO_DATA 等环境变量。
+
+2. 派生连接串（test_derived_test_urls）
+验证默认测试库地址
+以 pg_url 构造 Settings，断言 sqlalchemy_url 使用 psycopg 驱动，测试库后缀为 harness_postgresql_test，测试 Redis 为 15 号库。
+
+3. 显式测试库覆盖（test_explicit_test_database_url）
+验证自定义测试库配置
+传入 test_database_url，断言 test_sqlalchemy_url 指向 custom_test。
+
+4. 生产环境校验（test_production_rejects_debug / test_production_rejects_default_secret / test_production_accepts_hardened_config）
+验证生产配置约束
+断言生产环境禁止 debug 与默认密钥，合法密钥、管理员密码和 CORS 配置可通过校验并解析为列表。
+"""
 
 from __future__ import annotations
 

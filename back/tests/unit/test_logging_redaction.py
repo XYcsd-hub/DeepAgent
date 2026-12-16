@@ -1,4 +1,22 @@
-"""日志脱敏单元测试。"""
+"""日志脱敏单元测试。
+
+核心流程：
+1. 键值对脱敏（test_redact_key_value）
+验证等号与冒号敏感字段
+输入含 password=、token: 与 authorization= 的文本，断言敏感值被替换且保留 password=***。
+
+2. Bearer 与 JWT 脱敏（test_redact_bearer_and_jwt）
+验证认证串与令牌隐藏
+输入 Authorization Bearer 与 JWT 文本，断言令牌片段均被星号替换。
+
+3. JSON 与数据库 URL 脱敏（test_redact_quoted_json / test_redact_database_url）
+验证引号字段与连接串
+断言 JSON 中 password/token 值被替换且保留 username，数据库 URL 密码被替换为 ***。
+
+4. 普通文本保留（test_redact_keeps_normal_text）
+验证无敏感内容不变
+断言中文普通文本经 redact_text 后保持不变。
+"""
 
 from __future__ import annotations
 

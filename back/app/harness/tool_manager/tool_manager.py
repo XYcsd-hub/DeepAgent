@@ -7,6 +7,12 @@
 * 高风险工具对非 admin 角色创建人工审批单；
 * 捕获全部异常并返回标准失败结果；
 * 记录 metrics 指标并发布 ``tool.call`` / ``tool.result`` 事件。
+
+核心流程（execute）：
+1. 查找工具定义，不存在直接返回失败结果。
+2. 发布 tool.call 事件并做角色权限校验。
+3. 高风险工具对非 admin 角色创建审批单并返回待审批结果。
+4. 通过 ToolExecutor 执行工具，最后统一收尾（统计、事件、日志）。
 """
 
 from __future__ import annotations
@@ -26,9 +32,11 @@ from app.harness.tool_manager.tool_executor import ToolExecutor
 logger = logging.getLogger(__name__)
 
 
+# 工具管理器：统一负责工具查询、权限校验、审批与执行
 class ToolManager:
     """工具管理器（进程内单例）。"""
 
+    # 初始化管理器内部执行器、锁与调用计数
     def __init__(self) -> None:
         self._executor = ToolExecutor()
         self._lock = threading.RLock()
@@ -36,6 +44,7 @@ class ToolManager:
         self._failures = 0
 
     # ------------------------------------------------------------------ 查询
+    # 列出工具元数据（先确保工具已加载，失败时返回空列表）
     def list_tools(self, role: str | None = None) -> list[dict[str, Any]]:
         """列出工具元数据（可按角色过滤）。"""
         try:
@@ -45,6 +54,7 @@ class ToolManager:
             logger.warning("读取工具列表失败: %s", exc)
             return []
 
+    # 按名称获取工具定义
     def get(self, name: str) -> ToolSpec | None:
         """按名称获取工具定义。"""
         if not name:
@@ -55,6 +65,7 @@ class ToolManager:
             pass
         return tool_registry.get(name)
 
+    # 转换为 OpenAI function calling 的工具声明列表
     def to_openai_tools(self, role: str | None = None) -> list[dict[str, Any]]:
         """转换为 OpenAI function calling 的工具声明列表。"""
         tools: list[dict[str, Any]] = []
@@ -72,6 +83,7 @@ class ToolManager:
         return tools
 
     # ------------------------------------------------------------------ 执行
+    # 执行工具：权限校验 + 审批 + 执行 + 统一收尾，任何异常都不抛出
     def execute(
         self,
         name: str,
@@ -90,6 +102,7 @@ class ToolManager:
         tool_name = str(name or "")
         arguments = dict(arguments or {})
 
+        # 第一步：查找工具定义
         spec: ToolSpec | None = None
         try:
             spec = self.get(tool_name)
@@ -104,6 +117,7 @@ class ToolManager:
             )
 
         try:
+            # 第二步：发布调用事件并校验权限
             self._publish(
                 EventType.TOOL_CALL,
                 {
@@ -123,6 +137,7 @@ class ToolManager:
                 )
                 return self._finalize(spec, result, arguments, run_id)
 
+            # 第三步：高风险工具对非 admin 角色需要人工审批
             if spec.requires_approval and role != Roles.ADMIN and not skip_approval:
                 approval = self._request_approval(
                     spec, arguments, role=role, actor=actor, run_id=run_id
@@ -138,8 +153,10 @@ class ToolManager:
                 }
                 return self._finalize(spec, result, arguments, run_id)
 
+            # 第四步：实际执行工具并统一收尾
             result = self._executor.execute(spec, arguments, role=role, actor=actor)
             return self._finalize(spec, result, arguments, run_id)
+        # 兜底异常：任何异常都转换为失败结果，绝不让异常穿透
         except Exception as exc:  # pragma: no cover - 绝不让异常穿透
             logger.warning("工具执行流程异常(%s): %s", tool_name, exc)
             result = error_result(
@@ -150,6 +167,7 @@ class ToolManager:
             return self._finalize(spec, result, arguments, run_id)
 
     # ------------------------------------------------------------------ 内部
+    # 统一收尾：累计调用计数、记录指标、发布结果事件并写入执行日志
     def _finalize(
         self,
         spec: ToolSpec,
@@ -160,11 +178,13 @@ class ToolManager:
         """统一收尾：指标记录 + 事件发布 + 调用计数 + 工具日志。"""
         duration = float(result.get("duration_ms") or 0.0)
         success = bool(result.get("success"))
+        # 更新调用次数与失败次数统计
         with self._lock:
             self._calls += 1
             if not success:
                 self._failures += 1
 
+        # 记录指标（metrics 模块失败不影响结果）
         try:
             from app.monitor.metrics import metrics
 
@@ -172,6 +192,7 @@ class ToolManager:
         except Exception:  # pragma: no cover
             pass
 
+        # 发布工具结果事件
         self._publish(
             EventType.TOOL_RESULT,
             {
@@ -185,6 +206,7 @@ class ToolManager:
         self._log_execution(spec, result, arguments or {}, run_id)
         return result
 
+    # 在 run_id 存在时写入 tool_execution_logs 表（失败不影响工具结果）
     @staticmethod
     def _log_execution(
         spec: ToolSpec,
@@ -196,6 +218,7 @@ class ToolManager:
         if not run_id:
             return
         try:
+            # 延迟导入数据库与模型，避免模块加载时依赖外部环境
             from datetime import datetime, timedelta, timezone
 
             from sqlalchemy import select
@@ -207,6 +230,7 @@ class ToolManager:
             finished_at = datetime.now(timezone.utc)
             started_at = finished_at - timedelta(milliseconds=duration)
             with session_scope() as session:
+                # 根据 run_id 查找 Agent 运行记录，不存在则跳过写入
                 run = session.execute(
                     select(AgentRun).where(AgentRun.run_id == str(run_id))
                 ).scalar_one_or_none()
@@ -232,6 +256,7 @@ class ToolManager:
         except Exception as exc:  # pragma: no cover - 依赖环境
             logger.debug("工具执行日志写入失败（已忽略）: %s", exc)
 
+    # 权限校验：admin 直接放行，其它角色依次检查权限策略；异常时安全拒绝
     def _check_permission(self, spec: ToolSpec, role: str) -> str | None:
         """权限校验；返回拒绝原因，通过时返回 ``None``。
 
@@ -244,6 +269,7 @@ class ToolManager:
                 permission_manager,
             )
 
+            # 依次匹配权限标识、工具级权限与通用 execute 权限
             if permission_manager.is_permission_allowed(role, spec.permission):
                 return None
             if permission_manager.is_permission_allowed(role, f"tool:{spec.name}"):
@@ -255,6 +281,7 @@ class ToolManager:
             return f"权限校验失败，已拒绝执行工具 {spec.name}"
         return f"角色 {role} 没有权限执行工具 {spec.name}"
 
+    # 为高风险工具创建人工审批单（失败返回 None）
     def _request_approval(
         self,
         spec: ToolSpec,
@@ -281,6 +308,7 @@ class ToolManager:
             logger.warning("创建审批单失败(%s): %s", spec.name, exc)
             return None
 
+    # 发布工具事件（通过事件管理器，失败仅告警）
     @staticmethod
     def _publish(event_type: str, payload: dict[str, Any]) -> None:
         """发布工具事件（失败仅告警）。"""
@@ -293,11 +321,13 @@ class ToolManager:
         except Exception as exc:  # pragma: no cover
             logger.warning("工具事件发布失败(%s): %s", event_type, exc)
 
+    # 工具调用统计快照（注册数、调用数、失败数、成功率与风险分布）
     def stats(self) -> dict[str, Any]:
         """工具调用统计快照。"""
         with self._lock:
             calls, failures = self._calls, self._failures
         tools = self.list_tools()
+        # 按风险等级统计工具数量
         by_risk: dict[str, int] = {}
         for item in tools:
             key = str(item.get("risk_level") or "low")

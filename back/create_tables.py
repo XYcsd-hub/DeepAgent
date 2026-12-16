@@ -7,6 +7,27 @@
 
 用法：
     python create_tables.py
+
+核心流程：
+1. 环境准备（模块导入）
+初始化路径与输出编码
+将后端根目录加入 sys.path，并配置标准输出/错误为 UTF-8，随后导入全部 ORM 模型与数据库引擎。
+
+2. 连接与模型校验（get_engine / Base.metadata）
+确认数据库与表定义
+执行 SELECT 1 验证连接，并检查 Base.metadata 中的表数量是否等于 EXPECTED_TABLE_COUNT（24）。
+
+3. 建表（Base.metadata.create_all）
+创建缺失表
+调用 create_all 仅创建不存在的表，不删除或修改已有表结构。
+
+4. 表清单核对（inspect / get_table_names）
+输出检查结果
+查询 public schema 实际表名，逐表打印已存在/缺失状态，存在缺失表时退出码为 1。
+
+5. 资源清理（dispose_engine）
+释放连接
+无论成功或异常，在 finally 中释放数据库引擎连接池。
 """
 
 from __future__ import annotations

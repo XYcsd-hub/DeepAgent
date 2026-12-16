@@ -1,4 +1,22 @@
-"""Alembic 迁移环境：复用应用配置与 ORM 元数据。"""
+"""Alembic 迁移环境：复用应用配置与 ORM 元数据。
+
+核心流程：
+1. 配置与元数据加载（context.config / Base.metadata）
+读取迁移配置
+加载 alembic.ini 日志配置，将 settings.sqlalchemy_url 写入 sqlalchemy.url，并导入全部 ORM 模型，以 Base.metadata 作为 target_metadata。
+
+2. 迁移模式判断（context.is_offline_mode）
+选择执行方式
+根据 Alembic 上下文判断处于离线模式还是在线模式，分别调用对应迁移函数。
+
+3. 离线迁移（run_migrations_offline）
+生成 SQL 脚本
+不建立数据库连接，使用 literal_binds 和 named 参数风格配置上下文，在事务中运行迁移。
+
+4. 在线迁移（run_migrations_online / engine_from_config）
+直连数据库执行
+使用 NullPool 创建引擎，绑定连接与 target_metadata，在事务中执行 context.run_migrations()。
+"""
 
 from __future__ import annotations
 

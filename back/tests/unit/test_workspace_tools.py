@@ -1,4 +1,22 @@
-"""工作区相关工具单元测试。"""
+"""工作区相关工具单元测试。
+
+核心流程：
+1. 工具元数据检查（test_tool_metadata）
+验证四个工作区工具规格
+读取 python_workspace_exec、sandbox_file_write/read/list 的 __tool_spec__，断言名称、权限、风险等级与参数定义。
+
+2. 工作区代码执行（test_workspace_exec_forwards_path_and_image / test_workspace_exec_invalid_session / test_workspace_exec_non_zero_exit_keeps_data）
+验证执行工具转发与错误处理
+monkeypatch 假管理器与 ensure，断言路径与镜像透传、非法 session 返回 INVALID_SESSION_ID、非零退出保留 data 中的退出码与 stderr。
+
+3. 文件写入工具（test_file_write_success / test_file_write_error）
+验证写入封装
+注入 FakeWorkspaceManager，断言成功返回大小并记录调用参数，WorkspaceError 被捕获为 success=False 且错误含错误码。
+
+4. 文件读取与列表工具（test_file_read_success / test_file_read_error / test_file_list_success）
+验证读取与列目录封装
+断言读取成功返回 content，读取异常包含 FILE_NOT_FOUND，列表工具透传 recursive 并返回 count 与调用记录。
+"""
 
 from __future__ import annotations
 

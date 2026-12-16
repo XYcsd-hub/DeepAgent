@@ -1,4 +1,31 @@
-"""支付与退款子 Agent：退款资格判断、退款申请创建与进度查询。"""
+"""支付与退款子 Agent：退款资格判断、退款申请创建与进度查询。
+
+负责处理退款咨询、退款资格判断、退款申请创建、退款进度查询以及售后分析等请求。
+
+核心功能：
+1. 定义 PaymentAgent（name=payment）的关键词与可用工具集合。
+2. handle：根据是否已有退款单号选择进度查询，或依次执行售后分析、资格判断、
+   退款申请创建/退款进度查询。
+3. _reason：从客户描述中推断退款原因。
+4. _summary / _next_action：整理退款信息摘要与下一步建议。
+
+核心流程：
+1. 提取退款要素（PaymentAgent.handle / _reason）
+解析单号与原因
+从原话与上下文提取订单号、退款单号、客户 ID，并按质量、发错、不想要、物流等关键词推断退款原因。
+
+2. 已有退款单查询（handle）
+直接查询退款进度
+存在退款单号时只调用 query_refund，按 refund_no 返回状态、金额与到账时效。
+
+3. 资格判断与申请（handle）
+执行退款流程
+无退款单号时，有订单号先调用 analyze_after_sales，随后调用 check_refund_eligibility；客户明确要求退款时创建 create_refund，否则查询已有退款记录。
+
+4. 结果汇总（_summary / _next_action）
+生成退款摘要与建议
+整理资格判断、退款创建、进度查询与失败信息为中文摘要，并根据结果给出下一步动作建议。
+"""
 
 from __future__ import annotations
 
@@ -10,16 +37,21 @@ from app.agents.subagents import BaseSubAgent
 logger = logging.getLogger(__name__)
 
 
+# 支付与退款业务子 Agent
 class PaymentAgent(BaseSubAgent):
     """支付与退款业务子 Agent。"""
 
+    # 子 Agent 名称
     name = "payment"
+    # 能力描述
     description = "判断退款资格、创建退款申请、查询退款进度与到账时效"
+    # 业务域关键词
     keywords = [
         "退款", "退钱", "退我", "退一下", "申请退", "仅退款", "退货", "售后",
         "退款进度", "退款单", "到账", "打款", "多久退", "能不能退", "可以退吗",
         "支付", "付款", "扣款", "重复支付", "发票退款",
     ]
+    # 可调用工具列表
     tools = [
         "check_refund_eligibility",
         "analyze_after_sales",
@@ -28,6 +60,7 @@ class PaymentAgent(BaseSubAgent):
         "get_order",
     ]
 
+    # 执行退款相关工具
     async def handle(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
         """执行退款相关工具，返回契约结构。"""
         order_no = self.order_no(query, context)
@@ -36,9 +69,11 @@ class PaymentAgent(BaseSubAgent):
         reason = self._reason(query)
         calls: list[tuple[str, dict[str, Any]]] = []
 
+        # 已有退款单号时直接查询退款进度
         if refund_no:
             calls.append(("query_refund", {"refund_no": refund_no}))
         else:
+            # 有订单号时先做售后分析
             if order_no:
                 calls.append(
                     (
@@ -50,6 +85,7 @@ class PaymentAgent(BaseSubAgent):
                         },
                     )
                 )
+            # 判断退款资格
             calls.append(
                 (
                     "check_refund_eligibility",
@@ -60,6 +96,7 @@ class PaymentAgent(BaseSubAgent):
                     },
                 )
             )
+            # 客户明确要求申请退款时创建退款，否则查询已有退款记录
             if order_no and self.wants(
                 query, "申请退款", "帮我退", "我要退", "要退款", "退一下", "提交退款", "办理退款"
             ):
@@ -92,6 +129,7 @@ class PaymentAgent(BaseSubAgent):
         return self.build_response(summary, results, data)
 
     # ------------------------------------------------------------------ 辅助
+    # 从客户描述中推断退款原因
     @staticmethod
     def _reason(query: str) -> str:
         """从客户描述中推断退款原因。"""
@@ -104,10 +142,13 @@ class PaymentAgent(BaseSubAgent):
             return "不想要了"
         if any(word in text for word in ("物流", "没收到", "丢件")):
             return "物流原因未收到"
+        # 无法归类时使用通用原因
         return "客户申请退款"
 
+    # 汇总退款资格、申请与进度结果
     def _summary(self, results: list[dict[str, Any]]) -> str:
         parts: list[str] = []
+        # 展示退款资格判断结果
         eligibility = self.first_data(results, "check_refund_eligibility")
         if eligibility:
             if eligibility.get("eligible"):
@@ -122,6 +163,7 @@ class PaymentAgent(BaseSubAgent):
                     + "；".join(str(item) for item in eligibility.get("reasons") or [])
                     + "。"
                 )
+        # 展示退款申请创建结果
         created = self.first_data(results, "create_refund")
         if created:
             if created.get("created"):
@@ -133,6 +175,7 @@ class PaymentAgent(BaseSubAgent):
                 )
             elif created.get("message"):
                 parts.append(str(created["message"]))
+        # 展示退款进度查询结果
         refund = self.first_data(results, "query_refund")
         if refund:
             if refund.get("found") is False:
@@ -144,11 +187,13 @@ class PaymentAgent(BaseSubAgent):
                     f"退款金额 {refund.get('amount', 0)} 元，"
                     f"{refund.get('eta', '审核通过后 1-3 个工作日到账')}。"
                 )
+        # 汇总失败信息
         errors = self.errors_text(results)
         if errors:
             parts.append(f"部分信息查询失败（{errors}），建议转人工核实。")
         return "".join(parts) or "退款信息已查询完成。"
 
+    # 根据执行结果给出下一步动作建议
     def _next_action(self, results: list[dict[str, Any]]) -> str:
         created = self.first_data(results, "create_refund")
         if created.get("created"):

@@ -4,6 +4,29 @@
 - 运单号 logistics_no；
 - 状态 shipping_status；
 - 轨迹、当前位置、异常标记、预计送达等统一存放在 tracking_info（JSONB）。
+
+核心功能：
+1. 物流查询：分页筛选查询物流单、按 ID 获取详情。
+2. 轨迹追踪：按运单号（兼容订单号）查询轨迹，解析 tracking_info 中的事件与状态。
+3. 物流分析：计算停滞时长、判断异常类型并生成处理建议与知识引用。
+4. 创建与异常上报：新建物流单，登记异常事件并更新物流状态。
+
+核心流程：
+1. 物流查询（LogisticsService.list_logistics / get_logistics）
+分页与详情读取
+按状态、订单、客户、登录用户、异常标记与关键字过滤物流单，关键字匹配运单号、承运商、当前位置与订单号；按 ID 获取详情。
+
+2. 轨迹追踪（LogisticsService.track）
+解析运单轨迹
+按运单号查询物流单，未命中时以订单号反查最新物流单，并从 tracking_info 解析事件列表、当前位置、异常标记与预计送达时间。
+
+3. 物流分析（LogisticsService.analyze / _latest_event_time / _analysis_knowledge）
+判断异常并生成建议
+计算距最新轨迹事件的停滞时长，按丢件 > 异常 > 延误 > 停滞判定异常类型，输出摘要、处理建议并检索知识库引用（不可用时降级）。
+
+4. 创建与上报异常（LogisticsService.create_logistics / report_issue）
+写入物流数据
+校验订单存在与运单号唯一后创建物流单；上报异常时向 tracking_info 追加异常事件、置 is_abnormal=True 并更新 shipping_status 为 exception 或 delayed。
 """
 
 from __future__ import annotations
@@ -28,6 +51,7 @@ from app.schemas.logistics import (
 )
 
 
+# 各异常类型对应的默认处理建议
 _ANALYSIS_SUGGESTIONS: dict[str, list[str]] = {
     "lost": [
         "立即向承运商发起丢件核查并登记理赔",
@@ -56,21 +80,25 @@ _ANALYSIS_SUGGESTIONS: dict[str, list[str]] = {
 }
 
 
+# 物流数据访问仓库
 class LogisticsRepository(BaseRepository[Logistics]):
     """物流数据访问。"""
 
     model = Logistics
 
 
+# 物流业务服务
 class LogisticsService:
     """物流业务逻辑。"""
 
+    # 初始化物流服务，保存数据库会话与仓库
     def __init__(self, db: Session) -> None:
         """初始化物流服务。"""
         self.db = db
         self.repo = LogisticsRepository(db)
 
     # ------------------------------------------------------------------ 查询
+    # 分页查询物流单
     def list_logistics(
         self,
         *,
@@ -105,6 +133,7 @@ class LogisticsService:
             conditions.append(Order.customer_id == customer_id)
         if user_id is not None:
             conditions.append(Customer.account_user_id == user_id)
+        # 异常标记存放在 tracking_info JSONB 字段中，需按布尔值查询
         if is_abnormal is not None:
             conditions.append(
                 func.coalesce(
@@ -112,6 +141,7 @@ class LogisticsService:
                 )
                 == is_abnormal
             )
+        # 关键字匹配运单号、承运商、当前位置或订单号
         if keyword:
             pattern = f"%{keyword.strip()}%"
             conditions.append(
@@ -135,19 +165,23 @@ class LogisticsService:
         )
         return self.db.execute(stmt).scalars().all(), total
 
+    # 按 ID 获取物流单，不存在时抛出 404
     def get_logistics(self, logistics_id: int) -> Logistics:
         """按 ID 获取物流单。"""
         return self.repo.get_or_404(logistics_id, f"物流单不存在: {logistics_id}")
 
+    # 把物流单 ORM 对象转换为输出模型
     def to_out(self, logistics: Logistics) -> LogisticsOut:
         return LogisticsOut.model_validate(logistics)
 
+    # 按运单号或订单号追踪物流轨迹
     def track(self, logistics_no: str) -> TrackingResponse:
         """按运单号查询轨迹；也兼容传入订单号。"""
         keyword = logistics_no.strip()
         logistics = self.repo.get_by(logistics_no=keyword)
         order_no: str | None = None
 
+        # 运单号未命中时，尝试按订单号反查其最新物流单
         if logistics is None:
             order = self.db.execute(
                 select(Order).where(Order.order_no == keyword).limit(1)
@@ -164,6 +198,7 @@ class LogisticsService:
         if logistics is None:
             raise NotFoundError(f"未找到物流信息: {keyword}")
 
+        # 补充订单号信息
         if order_no is None:
             order = self.db.get(Order, logistics.order_id)
             order_no = order.order_no if order else None
@@ -187,11 +222,13 @@ class LogisticsService:
         )
 
     # ------------------------------------------------------------------ 分析
+    # 分析物流状态并给出处理建议
     def analyze(self, logistics_id: int) -> LogisticsAnalysisOut:
         """分析物流状态：停滞时长、异常类型、处理建议与知识引用。"""
         logistics = self.get_logistics(logistics_id)
         tracking = self.track(logistics.logistics_no)
         events = list(tracking.events or [])
+        # 计算距最新轨迹事件的停滞小时数
         latest_at = self._latest_event_time(events)
         stale_hours: float | None = None
         if latest_at is not None:
@@ -205,6 +242,7 @@ class LogisticsService:
 
         status = (logistics.shipping_status or "").lower()
         info = dict(logistics.tracking_info or {})
+        # 状态异常、显式异常标记或停滞超 48 小时均视为物流异常
         is_abnormal = (
             status in {"delayed", "exception", "lost"}
             or bool(tracking.is_abnormal)
@@ -212,6 +250,7 @@ class LogisticsService:
             or (stale_hours is not None and stale_hours > 48)
         )
 
+        # 按优先级判定异常类型：丢件 > 异常 > 延误 > 停滞
         abnormal_type = "none"
         has_lost_event = any(
             str(event.get("issue_type") or "").lower() == "lost" for event in events
@@ -225,6 +264,7 @@ class LogisticsService:
         elif is_abnormal:
             abnormal_type = "stale"
 
+        # 拼接文字摘要
         summary = (
             f"运单 {logistics.logistics_no}（{logistics.carrier or '未知承运商'}）"
             f"当前状态：{status or 'unknown'}"
@@ -260,9 +300,11 @@ class LogisticsService:
             generated_at=datetime.now(timezone.utc),
         )
 
+    # 从轨迹事件中解析最新事件时间
     @staticmethod
     def _latest_event_time(events: Sequence[dict[str, Any]]) -> datetime | None:
         """取最新轨迹事件时间；解析失败返回 None。"""
+        # 倒序遍历，取最近一条可解析的时间
         for event in reversed(list(events)):
             if not isinstance(event, dict):
                 continue
@@ -278,6 +320,7 @@ class LogisticsService:
             return parsed
         return None
 
+    # 检索物流异常相关知识
     def _analysis_knowledge(
         self, logistics: Logistics
     ) -> tuple[list[dict[str, Any]], bool]:
@@ -298,6 +341,7 @@ class LogisticsService:
         except Exception:  # pragma: no cover - 依赖 Milvus/知识库环境
             return [], False
 
+        # 知识库降级时不返回引用
         if isinstance(search_result, dict):
             if search_result.get("degraded"):
                 return [], False
@@ -318,11 +362,13 @@ class LogisticsService:
         return refs, bool(refs)
 
     # ------------------------------------------------------------------ 写入
+    # 创建物流单
     def create_logistics(self, payload: LogisticsCreate) -> Logistics:
         """创建物流单（内部/工具使用）。"""
         order = self.db.get(Order, payload.order_id)
         if order is None:
             raise NotFoundError(f"订单不存在: {payload.order_id}")
+        # 未提供运单号时自动生成，并校验运单号唯一
         logistics_no = (payload.logistics_no or "").strip() or self._generate_no()
         if self.repo.get_by(logistics_no=logistics_no) is not None:
             raise ConflictError("物流单号已存在")
@@ -341,6 +387,7 @@ class LogisticsService:
         self.db.refresh(logistics)
         return logistics
 
+    # 上报物流异常事件
     def report_issue(
         self, logistics_id: int, payload: ReportIssueRequest
     ) -> ReportIssueResponse:
@@ -350,6 +397,7 @@ class LogisticsService:
         info = dict(logistics.tracking_info or {})
         events = list(info.get("events") or [])
         location = payload.location or info.get("current_location")
+        # 追加一条异常轨迹事件
         events.append(
             {
                 "time": occurred_at.isoformat(),
@@ -365,6 +413,7 @@ class LogisticsService:
         if location:
             info["current_location"] = location
         logistics.tracking_info = info
+        # 丢件记为 exception，其余异常记为 delayed
         logistics.shipping_status = (
             "exception" if payload.issue_type == "lost" else "delayed"
         )
@@ -381,6 +430,7 @@ class LogisticsService:
         )
 
     # ------------------------------------------------------------------ 内部
+    # 生成唯一运单号
     @staticmethod
     def _generate_no() -> str:
         now = datetime.now(timezone.utc)

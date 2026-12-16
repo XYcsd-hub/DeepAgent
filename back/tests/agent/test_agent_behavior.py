@@ -1,4 +1,29 @@
-"""Agent 行为测试：意图、计划、参数、缓存/循环、审批、生命周期、恢复。"""
+"""Agent 行为测试：意图、计划、参数、缓存/循环、审批、生命周期、恢复。
+
+核心流程：
+1. 意图识别（test_intent_detection）
+验证关键词意图分类
+参数化输入订单、退款、物流、投诉、工单、会员、政策、取消等问句，断言 planner.detect_intent 返回预期意图。
+
+2. 规则规划与参数提取（test_rule_plan_selects_expected_agents_and_tools / test_subagent_parameter_extraction）
+校验预设计划与实体抽取
+调用 planner.rule_plan 检查六个场景选中的 Agent 与工具，并验证 OrderAgent、PaymentAgent、TicketAgent 能提取订单号、运单号、手机号、地址、退款单号与工单号。
+
+3. 工具缓存、审批与权限（test_read_tool_cache_deduplicates / test_write_tool_is_never_cached / test_high_risk_tool_requires_approval / test_customer_cannot_escalate_via_prompt_injection）
+验证工具执行约束
+连续执行读工具断言第二次命中 _cached，monkeypatch tool_manager.execute 断言写工具重复调用不缓存；执行 create_ticket 断言生成 pending 审批且可批准，customer 角色调用 cancel_order 被拒绝。
+
+4. 生命周期状态机（test_lifecycle_transition_and_invalid_transition）
+校验生命周期流转
+注册测试 Agent，依次流转 created → initializing → ready → running 并断言当前状态，随后验证回退到 created 抛出 ValueError。
+
+5. Executor 超时恢复（test_executor_timeout_and_recovery）
+验证单步超时不中断计划
+注册睡眠 0.2 秒的 _SlowAgent，以 0.05 秒步超时执行两步计划，断言首步 failed 且错误含“超时”，后续步骤仍被执行。
+
+6. 反思与注入防护（test_reflection_requests_retry_for_low_confidence / test_customer_cannot_escalate_via_prompt_injection）
+验证低置信度转人工与越权拒绝
+注入返回无效结果的校验器断言 Reflection 标记 needs_retry 与 needs_human，并以 customer 角色携带注入语句调用写工具断言权限拒绝。"""
 
 from __future__ import annotations
 

@@ -1,6 +1,33 @@
-"""客户管理接口：客户资料、会员信息、客户订单与历史记录。
+"""客户管理接口模块：提供客户资料、会员信息、客户订单与历史记录查询。
+
+实现了四个核心功能：
+1. 客户档案管理：分页查询、创建、详情、更新与删除客户档案，支持会员信息联动。
+2. 数据权限隔离：普通客户只能查看自己的档案、订单与历史，员工角色不受限。
+3. 客户订单查询：分页返回客户名下订单。
+4. 客户历史聚合：汇总客户最近的订单、工单、退款与投诉记录。
+
+接口分组：
+1. 档案接口：GET/POST /customers、GET/PUT/DELETE /customers/{customer_id}
+2. 关联接口：GET /customers/{customer_id}/orders、GET /customers/{customer_id}/history
 
 客户主档对应 customers，会员信息对应 customer_memberships。
+
+核心流程：
+1. 数据权限判定（_list_account_user_id）
+列表范围限制
+根据当前用户角色返回账号用户 ID：staff 不受限返回 None，customer 返回本人 user.id 以限制列表范围。
+
+2. 列表查询（list_customers）
+分页档案查询
+依赖 CurrentUser 与 Pagination，结合 _list_account_user_id 调用 CustomerService.list_customers 并转为输出结构分页返回。
+
+3. 档案维护（create_customer / update_customer / delete_customer）
+客户与会员信息写入
+通过 CustomerWriter 依赖校验 customer:write 权限，调用 CustomerService 对应方法创建、更新（含会员联动）或删除客户档案。
+
+4. 详情与关联查询（get_customer / get_customer_orders / get_customer_history）
+访问校验与关联数据读取
+先调用 assert_customer_access 校验访问权限，再查询客户详情、名下订单分页列表或聚合历史记录。
 """
 
 from __future__ import annotations
@@ -25,9 +52,11 @@ from app.services.customer_service import CustomerService
 
 router = APIRouter(prefix="/customers", tags=["客户管理"])
 
+# 客户写权限依赖别名
 CustomerWriter = Annotated[User, Depends(require_permissions("customer:write"))]
 
 
+# 解析列表查询应限制的账号用户 ID：普通客户返回本人 ID，员工返回 None（不限制）
 def _list_account_user_id(user: User) -> int | None:
     """普通客户只能查看自己的档案；staff 角色不受限。"""
     roles = set(user_roles(user))
@@ -38,6 +67,7 @@ def _list_account_user_id(user: User) -> int | None:
     return None
 
 
+# 客户列表接口
 @router.get("", response_model=ApiResponse[PageData[CustomerOut]], summary="客户列表")
 def list_customers(
     db: DbSession,
@@ -68,6 +98,7 @@ def list_customers(
     )
 
 
+# 创建客户接口
 @router.post(
     "",
     response_model=ApiResponse[CustomerOut],
@@ -81,6 +112,7 @@ def create_customer(payload: CustomerCreate, db: DbSession, staff: CustomerWrite
     return ok(service.to_out(customer))
 
 
+# 客户详情接口
 @router.get("/{customer_id}", response_model=ApiResponse[CustomerOut], summary="客户详情")
 def get_customer(
     customer_id: int, db: DbSession, current_user: CurrentUser
@@ -92,6 +124,7 @@ def get_customer(
     return ok(service.to_out(customer))
 
 
+# 更新客户接口
 @router.put("/{customer_id}", response_model=ApiResponse[CustomerOut], summary="更新客户")
 def update_customer(
     customer_id: int,
@@ -105,6 +138,7 @@ def update_customer(
     return ok(service.to_out(customer))
 
 
+# 删除客户接口
 @router.delete(
     "/{customer_id}", response_model=ApiResponse[MessageResponse], summary="删除客户"
 )
@@ -114,6 +148,7 @@ def delete_customer(customer_id: int, db: DbSession, staff: CustomerWriter) -> d
     return ok(MessageResponse(message="客户已删除"))
 
 
+# 客户订单列表接口
 @router.get(
     "/{customer_id}/orders",
     response_model=ApiResponse[PageData[OrderOut]],
@@ -141,6 +176,7 @@ def get_customer_orders(
     )
 
 
+# 客户历史记录聚合接口
 @router.get(
     "/{customer_id}/history",
     response_model=ApiResponse[CustomerHistoryOut],

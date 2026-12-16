@@ -1,6 +1,28 @@
 """工具：上报物流异常（写操作，高风险，需权限 logistics:write）。
 
 使用 logistics.shipping_status 与 tracking_info（JSONB）登记异常。
+输入运单号或订单号、异常类型与描述；输出异常单号、更新后的物流状态与处理建议。
+
+核心流程：
+1. 参数与权限校验（@tool / report_logistics_issue）
+校验异常上报入参
+装饰器声明 logistics:write 权限与高风险，issue_type 为必填并限定枚举值。
+函数校验运单号与订单号至少提供一个，非法异常类型归一化为 other。
+
+2. 构造异常记录（_ISSUE_TYPES / _SUGGESTIONS）
+生成异常单号与事件
+基于当前日期与 uuid 生成 issue_no，并构造包含时间、位置与描述的异常事件。
+从 _ISSUE_TYPES / _SUGGESTIONS 取异常中文标签与处理建议。
+
+3. 数据库写入（session_scope / report_logistics_issue）
+登记物流异常
+按运单号或订单号定位 logistics 记录，将异常事件追加到 tracking_info.events。
+标记 is_abnormal=True 并更新 shipping_status 为 exception 或 delayed。
+
+4. 演示数据回退与结果返回（demo_data.find_logistics / report_logistics_issue）
+降级并统一输出
+数据库异常或未找到时在 demo_data.LOGISTICS 中更新状态与事件，修改仅进程内生效。
+返回 reported、issue_no、异常类型标签、物流状态、处理建议与 source。
 """
 
 from __future__ import annotations
@@ -18,6 +40,7 @@ from app.tools import demo_data
 
 logger = logging.getLogger(__name__)
 
+# 物流异常类型到中文标签的映射
 _ISSUE_TYPES = {
     "delay": "物流延迟",
     "damaged": "包裹破损",
@@ -27,6 +50,7 @@ _ISSUE_TYPES = {
     "other": "其他异常",
 }
 
+# 各异常类型对应的处理建议
 _SUGGESTIONS = {
     "delay": ["联系承运商催派并核实滞留原因", "向客户同步最新预计送达时间"],
     "damaged": ["引导客户拍照留证", "提供补发或全额退款方案"],
@@ -37,6 +61,7 @@ _SUGGESTIONS = {
 }
 
 
+# 上报物流异常工具
 @tool(
     name="report_logistics_issue",
     description=(
@@ -68,14 +93,25 @@ def report_logistics_issue(
     order_no: str | None = None,
     description: str | None = None,
 ) -> dict[str, Any]:
-    """上报物流异常，返回异常单号与处理建议。"""
+    """上报物流异常，返回异常单号与处理建议。
+
+    参数：
+        issue_type：异常类型（delay/damaged/lost/wrong_address/rejected/other）。
+        tracking_no：快递运单号（可选，与 order_no 二选一）。
+        order_no：订单号（可选）。
+        description：异常描述（可选）。
+    返回异常单号、物流状态与处理建议。
+    """
+    # 必须提供运单号或订单号
     if not tracking_no and not order_no:
         return {
             "reported": False,
             "message": "请提供运单号或订单号后再上报物流异常。",
             "source": "demo",
         }
+    # 非法异常类型归一化为 other
     issue_type = issue_type if issue_type in _ISSUE_TYPES else "other"
+    # 生成异常单号与异常事件记录
     issue_no = f"LG{demo_data.now().strftime('%Y%m%d')}{uuid.uuid4().hex[:6].upper()}"
     occurred_at = demo_data.now()
     event = {
@@ -88,6 +124,7 @@ def report_logistics_issue(
     }
 
     try:
+        # 优先在数据库中定位物流记录并登记异常
         with session_scope() as session:
             logistics = None
             if tracking_no:
@@ -118,6 +155,7 @@ def report_logistics_issue(
                     )
             if logistics is None:
                 raise LookupError("物流记录不存在")
+            # 追加异常事件到 tracking_info 并标记异常/延迟状态
             info = dict(logistics.tracking_info or {})
             events = list(info.get("events") or [])
             events.append(event)
@@ -144,6 +182,7 @@ def report_logistics_issue(
         if not isinstance(exc, LookupError):
             logger.warning("report_logistics_issue 数据库操作失败，回退演示数据: %s", exc)
 
+    # 数据库不可用或未找到时回退演示数据
     item = demo_data.find_logistics(tracking_no=tracking_no, order_no=order_no)
     if item is None:
         return {
@@ -151,6 +190,7 @@ def report_logistics_issue(
             "message": "未找到对应的物流记录，无法上报异常。",
             "source": "demo",
         }
+    # 更新演示数据中的物流状态与事件列表
     for stored in demo_data.LOGISTICS:
         if stored["tracking_no"] == item["tracking_no"]:
             stored["is_abnormal"] = True

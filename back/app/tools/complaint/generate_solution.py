@@ -1,7 +1,31 @@
-"""工具：生成投诉处理方案（只读）。
+"""工具：生成投诉处理方案（只读，需权限 complaint:read）。
 
 根据投诉类别、严重程度和会员等级，生成可执行的处理步骤、补偿建议与回复话术，
 保证客服 Agent 在无 LLM 时也能给出专业方案。
+支持传入投诉单号（优先查数据库 complaints + customer_memberships，查不到时
+回退 demo_data 演示数据）或直接传入投诉类别与严重程度；输出处理步骤、补偿选项、
+回复模板、升级建议与后续回访提示。
+
+核心流程：
+1. 参数与权限校验（@tool / generate_solution）
+声明只读权限与参数
+装饰器声明 complaint:read 权限与低风险，参数包含 complaint_no、category、severity、customer_id。
+参数均可选，未传入时按默认规则生成方案。
+
+2. 数据库与演示数据查询（session_scope / demo_data.find_complaint）
+读取投诉与会员信息
+传入投诉单号时查询 complaints 表并按客户ID校验归属，同时读取 customer_memberships 会员等级。
+数据库异常或未命中时回退 demo_data 演示数据补全类别与严重程度。
+
+3. 方案生成（_SOLUTIONS / generate_solution）
+按类别与等级组装方案
+从 _SOLUTIONS 取对应类别的处理步骤与补偿建议，高等级会员与紧急投诉追加补偿项。
+根据 severity 生成适配时效的回复话术与升级对象。
+
+4. 返回标准结果（generate_solution / _category_label）
+输出方案字典
+汇总 complaint_no、类别中文标签、会员等级、步骤、补偿选项、回复模板与升级建议。
+返回包含 generated、source 等字段的 JSON 兼容字典。
 """
 
 from __future__ import annotations
@@ -18,6 +42,7 @@ from app.tools import demo_data
 
 logger = logging.getLogger(__name__)
 
+# 各投诉类别对应的标准处理步骤与补偿建议
 _SOLUTIONS: dict[str, dict[str, Any]] = {
     "logistics": {
         "steps": [
@@ -91,6 +116,7 @@ _SOLUTIONS: dict[str, dict[str, Any]] = {
 }
 
 
+# 生成投诉处理方案工具
 @tool(
     name="generate_solution",
     description=(
@@ -124,12 +150,23 @@ def generate_solution(
     severity: str = "normal",
     customer_id: int | None = None,
 ) -> dict[str, Any]:
-    """生成投诉处理方案。"""
+    """生成投诉处理方案。
+
+    参数：
+        complaint_no：投诉单号（可选，传入时查询投诉记录与客户会员等级）。
+        category：投诉类别（可选，默认 other）。
+        severity：严重程度（可选，默认 normal）。
+        customer_id：客户ID（可选，用于校验投诉归属与匹配会员补偿标准）。
+    返回包含处理步骤、补偿选项、回复模板与升级建议的字典。
+    """
     record: dict[str, Any] | None = None
+    # 默认按普通会员标准生成补偿方案
     member_level = "normal"
+    # 传入投诉单号时，优先从数据库读取投诉与会员信息
     if complaint_no:
         try:
             with session_scope() as session:
+                # 按投诉单号查询，若传了客户ID则一并校验归属
                 conditions = [Complaint.complaint_no == complaint_no.strip()]
                 if customer_id is not None:
                     conditions.append(Complaint.customer_id == int(customer_id))
@@ -140,8 +177,10 @@ def generate_solution(
                 )
                 if complaint is not None:
                     record = demo_data.complaint_to_dict(complaint)
+                    # 以投诉记录中的类别与严重程度补全参数
                     category = category or complaint.complaint_type
                     severity = severity or complaint.severity or "normal"
+                    # 查询客户会员等级，用于调整补偿标准
                     membership = session.execute(
                         select(CustomerMembership).where(
                             CustomerMembership.customer_id == complaint.customer_id
@@ -151,6 +190,7 @@ def generate_solution(
                         member_level = membership.membership_level
         except Exception as exc:  # noqa: BLE001
             logger.warning("generate_solution 查询数据库失败，回退演示数据: %s", exc)
+        # 数据库未命中时回退演示数据
         if record is None:
             demo = demo_data.find_complaint(
                 complaint_no=complaint_no, customer_id=customer_id
@@ -160,14 +200,18 @@ def generate_solution(
                 category = category or demo.get("complaint_type") or demo.get("category")
                 severity = severity or demo.get("severity") or "normal"
 
+    # 未识别类别时按其他售后处理，并复制一份补偿建议以便按条件追加
     category = category or "other"
     solution = _SOLUTIONS.get(category, _SOLUTIONS["other"])
     compensation = list(solution["compensation"])
+    # 高等级会员可申请上浮补偿
     if member_level in {"gold", "platinum"}:
         compensation.append("按高等级会员标准上浮补偿（可申请 50 元以内补偿券）")
+    # 紧急投诉追加加急响应说明
     if severity == "urgent":
         compensation.append("紧急工单：1 小时内响应，负责人直接跟进")
 
+    # 生成可直接发给客户的回复话术
     reply = (
         f"非常抱歉给您带来不好的体验。针对您反馈的"
         f"{_category_label(category)}问题，我们已安排专人跟进："
@@ -192,6 +236,7 @@ def generate_solution(
     }
 
 
+# 把投诉类别英文标识转换为中文名称
 def _category_label(category: str) -> str:
     return {
         "logistics": "物流",

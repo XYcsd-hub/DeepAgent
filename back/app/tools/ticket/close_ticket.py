@@ -1,6 +1,23 @@
 """工具：关闭工单（写操作，高风险，需权限 ticket:write）。
 
 数据库路径写入 ticket_logs 记录关闭操作与处理结论。
+
+核心流程：
+1. 参数与权限校验（@tool / ToolManager）
+校验入参与权限
+由工具 Schema 校验 ticket_no、resolution 必填，ToolManager 校验 ticket:write 权限并触发高风险审批。
+
+2. 数据库访问（session_scope / Ticket / TicketService）
+关闭工单
+按工单号查询 Ticket，调用 TicketService(session).close_ticket 传入 TicketCloseRequest 关闭工单并写入 ticket_logs。
+
+3. 演示数据回退（demo_data.find_ticket / TICKETS）
+降级关闭内存工单
+数据库不可用或未找到时检查工单状态，更新演示工单为 closed 并补充解决时间、关闭时间与解决说明。
+
+4. 标准结果返回（close_ticket）
+输出关闭结果
+返回 closed、previous_status、resolution、工单最新数据与 source 等字段，已关闭时返回提示。
 """
 
 from __future__ import annotations
@@ -21,6 +38,7 @@ from app.tools import demo_data
 logger = logging.getLogger(__name__)
 
 
+# 关闭工单工具
 @tool(
     name="close_ticket",
     description=(
@@ -44,8 +62,16 @@ logger = logging.getLogger(__name__)
 def close_ticket(
     ticket_no: str, resolution: str, note: str | None = None
 ) -> dict[str, Any]:
-    """关闭工单，返回关闭结果。"""
+    """关闭工单，返回关闭结果。
+
+    参数：
+        ticket_no：工单号（必填）。
+        resolution：解决方案/处理结果说明（必填）。
+        note：关闭备注（可选）。
+    返回关闭是否成功、关闭前状态与工单最新数据。
+    """
     try:
+        # 优先走数据库路径
         with session_scope() as session:
             ticket = (
                 session.execute(
@@ -57,6 +83,7 @@ def close_ticket(
             if ticket is None:
                 raise LookupError("工单不存在")
             previous_status = ticket.status
+            # 调用工单服务关闭工单并写入 ticket_logs
             try:
                 ticket = TicketService(session).close_ticket(
                     ticket.id,
@@ -84,6 +111,7 @@ def close_ticket(
         if not isinstance(exc, LookupError):
             logger.warning("close_ticket 数据库操作失败，回退演示数据: %s", exc)
 
+    # 数据库不可用或未找到时回退演示数据
     record = demo_data.find_ticket(ticket_no=ticket_no)
     if record is None:
         return {
@@ -101,6 +129,7 @@ def close_ticket(
             "source": "demo",
         }
     previous_status = record["status"]
+    # 更新演示数据中的工单状态、时间与描述
     for stored in demo_data.TICKETS:
         if stored["ticket_no"] == record["ticket_no"]:
             stored["status"] = "closed"

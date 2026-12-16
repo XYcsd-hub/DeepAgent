@@ -1,8 +1,30 @@
-"""全局配置。
+"""
+全局配置模块。
 
 配置项来源于环境变量与 ``back/.env``。文档确定的技术选型为
 PostgreSQL / Redis / Milvus / Ollama & OpenAI 兼容接口。``DATABASE_URL``
 可显式覆盖主库连接串；自动化测试使用独立的 ``<主库名>_test`` 测试库。
+
+核心流程：
+1. 配置模型定义（Settings）
+声明全部配置项
+通过 BaseSettings 定义应用、安全、跨域、数据库、Redis、Milvus、LLM、记忆、RAG、Agent、沙箱、邮件等字段与默认值，model_config 指定从 back/.env 读取并忽略大小写与多余项。
+
+2. 环境名称归一化（Settings._normalize_env）
+兼容环境别名
+field_validator 在解析前将 app_env 的 dev/local、test/pytest、prod 等别名转换为标准的 development/testing/production。
+
+3. 生产环境校验（Settings._validate_environment）
+阻止不安全配置
+model_validator 在模型构建后检查生产环境是否关闭 debug、替换默认 SECRET_KEY 与管理员密码、CORS 不使用通配符且关闭 ALLOW_DEMO_DATA。
+
+4. 派生连接信息（sqlalchemy_url / test_sqlalchemy_url / effective_redis_url / test_redis_url / effective_milvus_uri / knowledge_path）
+计算实际连接地址
+通过属性按需拼接 PostgreSQL、独立测试库、Redis、测试 Redis、Milvus 连接串及知识库目录绝对路径，并由 _normalize_database_url 统一 PostgreSQL 驱动前缀。
+
+5. 全局单例获取（get_settings / settings）
+缓存并共享配置
+get_settings 使用 lru_cache 缓存 Settings 实例，模块级 settings 在导入时创建并供全项目共享。
 """
 
 from __future__ import annotations
@@ -24,6 +46,7 @@ _DEFAULT_ADMIN_PASSWORD = "admin123"
 class Settings(BaseSettings):
     """应用配置（大小写不敏感，自动读取 back/.env）。"""
 
+    #Pydantic Settings 的配置类设置，主要作用是：指定程序从哪里读取 .env 环境变量文件，以及如何处理读取到的配置项
     model_config = SettingsConfigDict(
         env_file=str(BACKEND_DIR / ".env"),
         env_file_encoding="utf-8",

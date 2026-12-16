@@ -1,4 +1,26 @@
-"""工作区配额看门狗单元测试。"""
+"""工作区配额看门狗单元测试。
+
+核心流程：
+1. 统计目录用量（test_measure_reports_bytes_and_count）
+验证递归字节数与文件数
+在临时目录写入两个文件，调用 WorkspaceMonitor.measure 断言返回总字节 7 与文件数 2。
+
+2. 超字节触发（test_triggers_on_bytes）
+验证字节配额触发回调
+启动带 10 字节上限与 on_exceed 事件的监视器，写入超大文件后等待事件置位，停止后断言 exceeded 与 reason。
+
+3. 超文件数触发（test_triggers_on_file_count）
+验证文件数量配额
+启动 max_files=1 的监视器并写入两个文件，轮询等待 monitor.exceeded 变为 True。
+
+4. 未超限保持安静（test_stays_quiet_within_limits）
+验证正常范围内不触发
+写入未超限文件运行一段时间后停止，断言 exceeded 为 False。
+
+5. 收尾检查与回调容错（test_final_check_catches_fast_writer / test_callback_exception_is_swallowed）
+验证停止时复查与异常吞掉
+未启动直接 stop 仍检查并发现超限，回调抛出异常时断言异常被吞掉且 exceeded 仍置位。
+"""
 
 from __future__ import annotations
 

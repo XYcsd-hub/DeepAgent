@@ -1,4 +1,30 @@
-"""容器执行器单元测试（使用假 Docker 客户端，不依赖真实 Docker）。"""
+"""容器执行器单元测试（使用假 Docker 客户端，不依赖真实 Docker）。
+
+核心流程：
+1. 构造假 Docker 环境（_runner / FakeContainer）
+注入可控容器行为
+通过 FakeProvider/FakeClient/FakeContainers 返回预设状态的 FakeContainer，并支持配置错误与资源参数。
+
+2. 正常执行与清理（test_run_returns_stdout_and_removes_container / test_run_applies_security_limits）
+验证执行结果与沙箱隔离
+运行代码断言 stdout、退出码、未超时、容器已删除与超时参数，并检查禁网、只读、非 root、能力丢弃、内存/CPU/PID 限制与标签。
+
+3. 失败与超时处理（test_run_non_zero_exit_is_failure_but_keeps_output / test_run_timeout_kills_and_removes_container / test_wrapped_timeout_connection_error_is_detected）
+验证异常分支
+覆盖非零退出保留输出、wait 超时及包装的 ConnectionError 超时，断言 SANDBOX_TIMEOUT 并杀除容器。
+
+4. 输出截断与清理容错（test_run_truncates_output / test_run_removes_container_even_if_remove_fails）
+验证输出上限与清理健壮性
+配置 max_output_bytes 断言截断标记与长度，模拟 remove 抛错仍断言执行成功。
+
+5. 创建失败与镜像缺失（test_create_failure_raises_sandbox_error / test_image_not_found_maps_to_image_missing）
+验证 Docker 异常映射
+模拟 run 抛出普通异常与 ImageNotFound，断言抛出 SandboxError 并映射为 SANDBOX_UNAVAILABLE 与 IMAGE_MISSING。
+
+6. 工作区挂载与配额（test_run_with_workspace_mounts_and_sets_workdir / test_run_without_workspace_has_no_volumes / test_run_with_workspace_uses_custom_image / test_run_returns_quota_error_when_workspace_exceeds）
+验证工作区参数与配额
+断言挂载 volumes 与 working_dir=/workspace、无工作区时无 volumes 且工作目录 /tmp、自定义镜像生效，以及超配额返回 WORKSPACE_QUOTA_EXCEEDED 并清理容器。
+"""
 
 from __future__ import annotations
 

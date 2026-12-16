@@ -1,5 +1,9 @@
 """业务工具包入口：导入全部工具模块以触发 ``@tool`` 注册。
 
+本包集中管理客服系统对外提供的业务工具，包括客户、订单、物流、退款、
+投诉、工单与知识库等类别。各工具模块在被导入时会通过 ``@tool`` 装饰器
+自动完成注册，供主控 Agent 按需调用。
+
 共 24 个工具：
 - customer 3：get_customer_info / update_customer_info / get_membership
 - order 3：get_order / modify_order / cancel_order
@@ -8,6 +12,19 @@
 - complaint 4：analyze_complaint / generate_solution / create_complaint / get_complaint_tracking
 - ticket 5：create_ticket / assign_ticket / update_ticket / close_ticket / escalate_ticket
 - knowledge 2：search_customer_policy / search_faq
+
+核心流程：
+1. 工具模块导入
+触发工具注册
+导入 customer、order、logistics、refund、complaint、ticket、knowledge 七类共 24 个工具模块。
+
+2. 装饰器自动注册（@tool）
+登记工具元数据
+工具函数在模块加载时经 @tool 装饰器注册到工具表，供 Executor 按名称调度。
+
+3. 工具符号导出（__all__）
+暴露公共接口
+通过 __all__ 统一导出 24 个工具函数，供上层代码按需导入使用。
 """
 
 from __future__ import annotations

@@ -2,6 +2,24 @@
 
 中文按“单字 + 2-gram”切分，英文按词切分；索引全量常驻内存，
 适合客服知识库这类中小规模语料（万级块以内）。
+
+实现了三个核心功能：
+1. 分词：中英文混合分词并过滤停用词。
+2. 建索引：统计每块词频、文档长度与文档频率，计算平均文档长度。
+3. 检索打分：按 BM25 公式计算相关性分数，归一化后返回 Top-K 文本块。
+
+核心流程：
+1. 中英文分词（tokenize）
+切分查询与文本
+转小写后用正则提取英文/数字词与连续中文字段，中文按单字或 2-gram 切分，过滤停用词后返回词列表。
+
+2. 构建索引（BM25Retriever.fit）
+统计词频与文档频率
+对每个文本块分词并计算词频、文档长度与文档频率，计算平均文档长度并将 ready 置为是否非空。
+
+3. 检索打分（BM25Retriever.search）
+按 BM25 公式召回
+对查询分词后逐块累加 IDF 与长度归一化词频得分，过滤零分并按分数降序取 Top-K，以最高分归一化输出 score 与 raw_score。
 """
 
 from __future__ import annotations
@@ -55,6 +73,7 @@ class BM25Retriever:
         self._ready = False
 
     # ------------------------------------------------------------------ 索引
+    # 全量构建 BM25 索引
     def fit(self, chunks: list[dict[str, Any]]) -> None:
         """构建 BM25 索引。"""
         self._chunks = list(chunks or [])
@@ -66,6 +85,7 @@ class BM25Retriever:
             freqs = Counter(tokens)
             self._term_freqs.append(freqs)
             self._doc_lengths.append(len(tokens))
+            # 统计每个词出现在多少个文档中（用于计算 IDF）
             for term in freqs:
                 self._doc_freqs[term] += 1
         total_length = sum(self._doc_lengths)
@@ -73,15 +93,18 @@ class BM25Retriever:
         self._ready = bool(self._chunks)
         logger.info("BM25 索引完成: %s 个文本块", len(self._chunks))
 
+    # 索引是否已就绪
     @property
     def ready(self) -> bool:
         return self._ready
 
+    # 索引包含的文本块数量
     @property
     def size(self) -> int:
         return len(self._chunks)
 
     # ------------------------------------------------------------------ 检索
+    # 按查询词计算 BM25 分数并返回 Top-K 文本块
     def search(self, query: str, top_k: int = 10) -> list[dict[str, Any]]:
         """检索与 query 最相关的文本块。"""
         if not self._ready or not query.strip():
@@ -99,7 +122,9 @@ class BM25Retriever:
                 if not frequency:
                     continue
                 doc_freq = self._doc_freqs.get(token, 0)
+                # IDF 分量：越少见的词权重越高
                 idf = math.log(1 + (total_docs - doc_freq + 0.5) / (doc_freq + 0.5))
+                # 长度归一化后的词频分母
                 denominator = frequency + self.k1 * (
                     1 - self.b + self.b * (doc_length / self._avg_length if self._avg_length else 0)
                 )
@@ -118,6 +143,7 @@ class BM25Retriever:
                     "content": chunk.get("content", ""),
                     "metadata": dict(chunk.get("metadata") or {}),
                     "source": (chunk.get("metadata") or {}).get("source", "knowledge"),
+                    # 归一化分数（0~1），同时保留原始分数供调试
                     "score": round(score / max_score, 4) if max_score else 0.0,
                     "raw_score": round(score, 4),
                     "retriever": "bm25",

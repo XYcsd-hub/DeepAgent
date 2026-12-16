@@ -1,9 +1,36 @@
-"""任务调度与并发控制：信号量限流、超时控制、取消与状态快照。
+"""
+任务调度与并发控制：信号量限流、超时控制、取消与状态快照。
 
-* 使用 ``asyncio.Semaphore`` 限制并发度（默认取 settings.max_concurrent_tasks）；
-* 每个任务记录 pending/running/succeeded/failed/cancelled 状态与耗时；
-* 超时由 ``asyncio.wait_for`` 控制，取消支持跨线程安全触发；
-* 状态变化发布 task.started / task.completed / task.failed 事件并写入 metrics。
+核心功能：
+1. 使用 ``asyncio.Semaphore`` 限制并发度（默认取 settings.max_concurrent_tasks）；
+2. 每个任务记录 pending/running/succeeded/failed/cancelled 状态、排队耗时与执行耗时；
+3. 超时由 ``asyncio.wait_for`` 控制，取消支持跨线程安全触发；
+4. 状态变化发布 task.started / task.completed / task.failed 事件并写入 metrics；
+5. 提供单个任务查询、任务快照、按状态统计与历史记录裁剪能力。
+
+工作流程：run() 登记 pending -> 获取信号量 -> 标记 running 并发布事件
+-> 在超时限制内执行协程 -> finally 收尾更新状态、释放信号量并发布结果事件。
+
+核心流程：
+1. 任务登记与排队（TaskScheduler.run）
+登记 pending 并等待并发槽位
+初始化任务记录为 pending，调用 _get_semaphore 获取当前事件循环的信号量并 await acquire，排队取消时记为 cancelled 并抛出。
+
+2. 运行与超时控制（run）
+在限流下执行协程
+获取信号量后标记 running、记录任务句柄与事件循环，发布 TASK_STARTED 事件，使用 asyncio.wait_for 执行 coro_factory 并区分成功、取消、超时与异常。
+
+3. 收尾与事件发布（_finish / _publish）
+更新终态并释放资源
+写入最终状态、耗时与错误，清理任务引用并调用 _trim_records 裁剪历史，记录 metrics 并发布 TASK_COMPLETED 或 TASK_FAILED 事件，最后释放信号量。
+
+4. 取消任务（TaskScheduler.cancel）
+跨线程安全取消
+查询任务记录，排队中的任务直接改为 cancelled，运行中的任务通过所属事件循环 call_soon_threadsafe 调用 task.cancel。
+
+5. 状态查询与快照（is_running / get / snapshot / stats）
+观测调度状态
+提供单任务查询、运行/排队统计、可用槽位与最近 50 条任务快照，以及按状态聚合与平均耗时统计。
 """
 
 from __future__ import annotations
@@ -26,14 +53,17 @@ T = TypeVar("T")
 _MAX_RECORDS = 200
 
 
+# 获取当前 UTC ISO 时间字符串
 def _utcnow_iso() -> str:
     """当前 UTC ISO 时间。"""
     return datetime.now(timezone.utc).isoformat()
 
 
+# 并发任务调度器
 class TaskScheduler:
     """并发任务调度器（进程内单例）。"""
 
+    # ---- 初始化并发上限、锁与任务记录容器
     def __init__(self, max_concurrency: int | None = None) -> None:
         configured = int(getattr(settings, "max_concurrent_tasks", 5) or 5)
         self._max_concurrency = max(1, int(max_concurrency or configured))
@@ -45,20 +75,24 @@ class TaskScheduler:
         self._loops: dict[str, asyncio.AbstractEventLoop] = {}
 
     # ------------------------------------------------------------------ 属性
+    # 读取最大并发数
     @property
     def max_concurrency(self) -> int:
         """最大并发数。"""
         with self._lock:
             return self._max_concurrency
 
+    # 设置最大并发数
     @max_concurrency.setter
     def max_concurrency(self, value: int) -> None:
         """调整最大并发数（对已创建的信号量生效需在下个事件循环）。"""
         with self._lock:
             self._max_concurrency = max(1, int(value or 1))
+            # 清空旧信号量，下次获取时按新上限重建
             self._semaphores.clear()
 
     # ------------------------------------------------------------------ 执行
+    # 在并发限制内执行协程工厂
     async def run(
         self, task_no: str, coro_factory: Callable[[], Awaitable[T]]
     ) -> T:
@@ -84,6 +118,7 @@ class TaskScheduler:
                 }
             )
 
+        # 排队等待信号量；排队期间被取消也要登记为 cancelled
         try:
             await semaphore.acquire()
         except asyncio.CancelledError:
@@ -104,6 +139,7 @@ class TaskScheduler:
                     "queue_ms": round(queue_ms, 2),
                 }
             )
+            # 保存任务句柄与所属事件循环，供 cancel() 跨线程安全取消
             if current is not None:
                 self._tasks[task_no] = current
             self._loops[task_no] = loop
@@ -117,6 +153,7 @@ class TaskScheduler:
         status = TaskStatus.FAILED
         error: str | None = None
         try:
+            # 使用 wait_for 实现任务级超时，并延迟调用协程工厂
             result = await asyncio.wait_for(coro_factory(), timeout=timeout)
             status = TaskStatus.SUCCEEDED
             return result
@@ -133,15 +170,18 @@ class TaskScheduler:
             error = str(exc) or type(exc).__name__
             raise
         finally:
+            # 收尾：记录最终状态并释放并发信号量
             duration = (time.perf_counter() - started) * 1000
             self._finish(task_no, status, error, duration)
             semaphore.release()
 
+    # 直接执行已创建的协程
     async def run_coro(self, task_no: str, coro: Awaitable[T]) -> T:
         """直接执行已创建的协程（便捷方法）。"""
         return await self.run(task_no, lambda: coro)
 
     # ------------------------------------------------------------------ 取消
+    # 取消指定任务（支持跨线程安全触发）
     def cancel(self, task_no: str) -> bool:
         """取消任务；返回是否成功发出取消请求。"""
         task_no = str(task_no or "")
@@ -152,6 +192,7 @@ class TaskScheduler:
             if record is None:
                 return False
             if task is None or task.done():
+                # 尚未真正开始执行（仍在排队）时直接修改状态即可
                 if record.get("status") == TaskStatus.PENDING:
                     record["status"] = TaskStatus.CANCELLED
                     record["finished_at"] = _utcnow_iso()
@@ -159,6 +200,7 @@ class TaskScheduler:
                     return True
                 return False
         try:
+            # 通过所属事件循环线程安全地取消 asyncio.Task
             if loop is not None and not loop.is_closed():
                 loop.call_soon_threadsafe(task.cancel)
             else:  # pragma: no cover - 无事件循环时直接取消
@@ -169,18 +211,21 @@ class TaskScheduler:
             return False
 
     # ------------------------------------------------------------------ 查询
+    # 判断任务是否正在运行
     def is_running(self, task_no: str) -> bool:
         """任务是否正在运行。"""
         with self._lock:
             record = self._records.get(str(task_no or ""))
             return bool(record and record.get("status") == TaskStatus.RUNNING)
 
+    # 获取单个任务状态记录
     def get(self, task_no: str) -> dict[str, Any] | None:
         """获取单个任务状态。"""
         with self._lock:
             record = self._records.get(str(task_no or ""))
             return dict(record) if record else None
 
+    # 获取任务状态快照
     def snapshot(self) -> dict[str, Any]:
         """任务状态快照。
 
@@ -205,6 +250,7 @@ class TaskScheduler:
             "tasks": records[:50],
         }
 
+    # 按状态统计任务数量与平均耗时
     def stats(self) -> dict[str, Any]:
         """按状态统计任务数量与平均耗时。"""
         with self._lock:
@@ -225,6 +271,7 @@ class TaskScheduler:
             "max_concurrency": self.max_concurrency,
         }
 
+    # 清空任务记录
     def clear(self) -> None:
         """清空任务记录（测试隔离用）。"""
         with self._lock:
@@ -233,6 +280,7 @@ class TaskScheduler:
             self._loops.clear()
 
     # ------------------------------------------------------------------ 内部
+    # 获取当前事件循环对应的信号量
     def _get_semaphore(self) -> asyncio.Semaphore:
         """获取当前事件循环对应的信号量。"""
         loop = asyncio.get_running_loop()
@@ -244,6 +292,7 @@ class TaskScheduler:
                 self._semaphores[key] = semaphore
             return semaphore
 
+    # 任务收尾处理
     def _finish(
         self, task_no: str, status: str, error: str | None, duration_ms: float
     ) -> None:
@@ -270,6 +319,7 @@ class TaskScheduler:
         except Exception:  # pragma: no cover
             pass
 
+        # 成功发布 task.completed，其余终态统一发布 task.failed
         event_type = (
             EventType.TASK_COMPLETED
             if status == TaskStatus.SUCCEEDED
@@ -286,6 +336,7 @@ class TaskScheduler:
             task_no,
         )
 
+    # 裁剪历史任务记录
     def _trim_records(self) -> None:
         """限制历史任务记录数量，避免内存增长。"""
         if len(self._records) <= _MAX_RECORDS:
@@ -299,6 +350,7 @@ class TaskScheduler:
         for key, _ in finished[: max(0, len(self._records) - _MAX_RECORDS)]:
             self._records.pop(key, None)
 
+    # 发布任务事件
     @staticmethod
     def _publish(event_type: str, payload: dict[str, Any], task_no: str) -> None:
         """发布任务事件（失败仅告警）。"""

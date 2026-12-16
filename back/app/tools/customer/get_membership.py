@@ -1,6 +1,27 @@
 """工具：查询会员信息（只读）。
 
 数据库优先读取 customer_memberships；数据库不可用时使用演示数据。
+
+核心流程：
+1. 参数与权限校验（@tool / get_membership）
+校验查询条件
+装饰器声明 customer:read 权限与低风险，参数支持 customer_id 或 phone。
+两者至少提供一个，否则返回提示及全部会员等级。
+
+2. 数据库查询（session_scope / get_membership）
+读取客户与会员记录
+按客户ID或手机号查询 customers，再读取 customer_memberships 与 orders 累计消费。
+调用 demo_data.membership_to_dict 组装会员等级与权益信息。
+
+3. 演示数据回退（demo_data.find_customer / demo_data.membership_to_dict）
+数据库异常时降级
+数据库异常或客户不存在时调用 demo_data.find_customer 查找演示客户。
+按客户会员等级生成权益字典，标注 source 为 demo。
+
+4. 返回标准结果（get_membership）
+统一输出字典
+返回包含 found、source 及会员等级、折扣、包邮门槛、积分倍率等权益字段的字典。
+未找到时返回提示与 demo_data.MEMBERSHIPS 等级列表。
 """
 
 from __future__ import annotations
@@ -18,6 +39,7 @@ from app.tools import demo_data
 logger = logging.getLogger(__name__)
 
 
+# 查询会员信息工具
 @tool(
     name="get_membership",
     description=(
@@ -39,7 +61,14 @@ logger = logging.getLogger(__name__)
 def get_membership(
     customer_id: int | None = None, phone: str | None = None
 ) -> dict[str, Any]:
-    """查询会员信息。"""
+    """查询会员信息。
+
+    参数：
+        customer_id：客户ID（可选）。
+        phone：客户手机号（可选）。
+    返回会员等级与权益信息；未提供条件或未找到时返回提示及全部会员等级。
+    """
+    # 至少提供客户ID或手机号
     if customer_id is None and not phone:
         return {
             "found": False,
@@ -48,6 +77,7 @@ def get_membership(
             "source": "demo",
         }
     try:
+        # 优先从数据库查询客户、会员记录与累计消费
         with session_scope() as session:
             stmt = select(Customer)
             if customer_id is not None:
@@ -79,6 +109,7 @@ def get_membership(
     except Exception as exc:  # noqa: BLE001
         logger.warning("get_membership 查询数据库失败，使用演示数据: %s", exc)
 
+    # 数据库不可用时回退演示数据
     customer = demo_data.find_customer(customer_id=customer_id, phone=phone)
     if customer is None:
         return {

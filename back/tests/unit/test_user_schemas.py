@@ -1,4 +1,22 @@
-"""用户管理数据结构单元测试：用户类型与角色列表校验。"""
+"""用户管理数据结构单元测试：用户类型与角色列表校验。
+
+核心流程：
+1. 构造基础载荷（_create_payload）
+准备创建用户数据
+生成含 username、password、user_type=staff 与 role_codes=["agent"] 的字典并支持字段覆盖。
+
+2. 合法用户创建（test_user_create_accepts_valid_staff / test_user_create_accepts_customer_type）
+验证 user_type 与角色组合
+断言 staff 与 customer 类型可正常通过 UserCreate 校验并保留角色列表。
+
+3. 非法用户创建（test_user_create_rejects_unknown_user_type / test_user_create_requires_role_codes / test_user_create_rejects_empty_role_codes）
+验证创建校验拒绝
+参数化测试 root、空串、大写 STAFF、admin 及缺失或空 role_codes 均抛出 ValidationError。
+
+4. 用户更新与自助资料（test_user_update_accepts_partial_fields / test_user_update_rejects_unknown_user_type / test_user_update_rejects_empty_role_codes / test_user_update_requires_user_type_when_provided / test_self_profile_update_still_forbids_role_fields）
+验证更新模型约束
+断言 UserUpdate 支持部分字段、拒绝未知类型与空角色、提供类型时可带角色，SelfProfileUpdate 禁止 role_codes。
+"""
 
 from __future__ import annotations
 

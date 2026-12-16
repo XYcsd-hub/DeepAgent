@@ -1,4 +1,17 @@
-"""AgentRunner 主链路接线测试：run 记录、事件落库与 context 透传。"""
+"""AgentRunner 主链路接线测试：run 记录、事件落库与 context 透传。
+
+核心流程：
+1. 发起对话请求（test_chat_creates_agent_run_and_events）
+调用对话接口
+携带认证头向 /api/v1/chat/completions 发送“帮我查订单”和 session_id=pytest-wiring，断言 HTTP 200 并取得 task_no。
+
+2. 校验运行与事件落库（test_chat_creates_agent_run_and_events）
+检查数据库记录
+在 session_scope 中按 run_id 查询 AgentRun，断言状态为 succeeded/failed 且 agent_name 为 supervisor，并统计同一 run_id 的 AgentEvent 数量大于 0。
+
+3. 直接调用运行器（test_agent_runner_accepts_context）
+验证 context 透传
+通过 asyncio.run 调用 agent_runner.run，传入订单查询、session_id、task_no=TASK-PYTEST 与 role/actor 上下文，断言返回 task_no 一致且结果包含 answer。"""
 
 from __future__ import annotations
 

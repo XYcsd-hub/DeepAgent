@@ -1,4 +1,22 @@
-"""DockerClientProvider 残留容器回收测试（假 Docker 客户端）。"""
+"""DockerClientProvider 残留容器回收测试（假 Docker 客户端）。
+
+核心流程：
+1. 构造假客户端提供者（_provider / FakeContainers）
+记录容器列表调用
+通过 client_factory 注入返回 FakeContainers 的假客户端，并记录 list 调用参数。
+
+2. 清理带标签容器（test_cleanup_orphans_removes_labelled_containers）
+验证孤儿容器回收
+断言 cleanup_orphans 返回删除数量 2，两个容器均被删除，且使用 all=True 与 label=harness.sandbox=true 过滤。
+
+3. 单容器失败容错（test_cleanup_orphans_continues_after_single_remove_failure）
+验证部分失败继续清理
+第一个容器 remove 抛异常时，断言返回 1 且第二个健康容器仍被删除。
+
+4. 列举失败处理（test_cleanup_orphans_returns_zero_when_listing_fails）
+验证 Docker 不可用时返回 0
+模拟 list 抛出 RuntimeError，断言 cleanup_orphans 返回 0 而不向外抛错。
+"""
 
 from __future__ import annotations
 

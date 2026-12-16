@@ -1,4 +1,37 @@
-"""任务提示词：计划生成、子 Agent 任务、最终回答与反思提示词构造。"""
+"""任务提示词：计划生成、子 Agent 任务、最终回答与反思提示词构造。
+
+本模块提供多种用于驱动 LLM 执行任务的提示词模板构造函数，覆盖计划拆解、
+子 Agent 推理、工具结果汇总回答以及执行后反思校验等环节。
+
+核心功能：
+1. _format_context：把上下文字典裁剪为精简的 JSON 片段嵌入提示词。
+2. build_task_prompt：构造单个任务的执行提示词（支持字典或字符串任务）。
+3. build_plan_prompt：构造计划生成提示词，约束 LLM 只输出指定 JSON 结构。
+4. build_subagent_prompt：构造子 Agent 的推理提示词。
+5. build_answer_prompt：构造最终回答提示词，可选附上反思校验结论。
+6. build_reflection_prompt：构造反思提示词，要求输出 valid/issues/confidence JSON。
+
+核心流程：
+1. 裁剪上下文片段（_format_context）
+提取关键上下文
+只保留 intent、customer_id、session_id 等关键字段并序列化为 JSON，超长时截断到 limit。
+
+2. 构造任务提示词（build_task_prompt / build_subagent_prompt）
+驱动任务与子 Agent 推理
+把任务标题、负责 Agent、可用工具与上下文组织成提示词；子 Agent 提示词附加职责、工具与客户原话，要求基于工具结果总结。
+
+3. 构造计划提示词（build_plan_prompt）
+约束模型输出计划 JSON
+列出可用子 Agent 及工具，要求把客户诉求拆解为 2~4 步并只输出指定结构的 JSON。
+
+4. 构造回答提示词（build_answer_prompt）
+汇总工具结果生成答复
+把工具结果序列化并截断，存在反思结论时附带 valid/issues/confidence 提醒，约束中文回答格式与长度。
+
+5. 构造反思提示词（build_reflection_prompt）
+校验结果完整性
+将客户问题、执行计划与执行结果交给模型，要求输出 valid、issues、confidence 组成的 JSON。
+"""
 
 from __future__ import annotations
 
@@ -6,20 +39,27 @@ import json
 from typing import Any
 
 
+# 把上下文字典裁剪并序列化为提示词片段
 def _format_context(context: dict[str, Any] | None, limit: int = 800) -> str:
     """把上下文字典压缩成提示词片段。"""
+    # 无上下文时返回占位文本
     if not context:
         return "（无）"
+    # 只保留指定关键字段，过滤掉空值
     keys = ("intent", "customer_id", "session_id", "order_no", "ticket_no", "history_summary", "memory_summary")
     picked = {key: context[key] for key in keys if context.get(key) not in (None, "", [], {})}
+    # 没有可用字段时至少保留 session_id
     if not picked:
         picked = {"session_id": context.get("session_id")}
     text = json.dumps(picked, ensure_ascii=False, default=str)
+    # 超长时截断，避免提示词过长
     return text[:limit]
 
 
+# 构造单个任务的执行提示词
 def build_task_prompt(task: str | dict[str, Any], context: dict[str, Any] | None = None) -> str:
     """构造单个任务的执行提示词。"""
+    # 字典任务：按标题、负责 Agent、可用工具等字段拼装
     if isinstance(task, dict):
         title = task.get("title") or task.get("step") or "处理客户问题"
         agent = task.get("agent") or "supervisor"
@@ -32,6 +72,7 @@ def build_task_prompt(task: str | dict[str, Any], context: dict[str, Any] | None
             "要求：只调用必要的工具，基于工具结果给出中文结论，不得编造数据。",
         ]
         return "\n".join(lines)
+    # 字符串任务：直接作为任务描述嵌入提示词
     return (
         f"任务：{task}\n"
         f"会话上下文：{_format_context(context)}\n"
@@ -39,12 +80,14 @@ def build_task_prompt(task: str | dict[str, Any], context: dict[str, Any] | None
     )
 
 
+# 构造计划生成提示词
 def build_plan_prompt(
     query: str,
     context: dict[str, Any] | None = None,
     agents: list[dict[str, Any]] | None = None,
 ) -> str:
     """构造计划生成提示词（要求 LLM 返回 JSON）。"""
+    # 逐个整理可用子 Agent 的名称、职责与工具
     agent_lines = []
     for agent in agents or []:
         agent_lines.append(
@@ -65,6 +108,7 @@ def build_plan_prompt(
     )
 
 
+# 构造子 Agent 的推理提示词
 def build_subagent_prompt(
     agent_name: str,
     description: str,
@@ -82,6 +126,7 @@ def build_subagent_prompt(
     )
 
 
+# 构造最终回答提示词
 def build_answer_prompt(
     query: str,
     tool_calls: list[dict[str, Any]] | None = None,
@@ -90,8 +135,10 @@ def build_answer_prompt(
     reflection: dict[str, Any] | None = None,
 ) -> str:
     """构造最终回答提示词（把工具结果交给 LLM）。"""
+    # 将工具调用结果序列化为 JSON 并截断，控制长度
     results_text = json.dumps(tool_calls or [], ensure_ascii=False, default=str)[:6000]
     reflection_text = ""
+    # 有反思结论时附上校验信息，提醒模型谨慎措辞
     if reflection:
         reflection_text = (
             f"\n结果校验：valid={reflection.get('valid')}，问题={reflection.get('issues')}，"
@@ -108,6 +155,7 @@ def build_answer_prompt(
     )
 
 
+# 构造反思提示词
 def build_reflection_prompt(
     query: str,
     plan: dict[str, Any] | list[dict[str, Any]],
@@ -123,6 +171,7 @@ def build_reflection_prompt(
     )
 
 
+# 模块导出列表
 __all__ = [
     "build_task_prompt",
     "build_plan_prompt",

@@ -1,4 +1,22 @@
-"""退款 / 投诉 / 工单工具集成测试（24 表结构）。"""
+"""退款 / 投诉 / 工单工具集成测试（24 表结构）。
+
+核心流程：
+1. 准备已支付订单（_seed_paid_order）
+构造售后测试数据
+在事务中创建客户并通过 OrderService 创建已支付订单，返回客户 ID、订单号与订单 ID。
+
+2. 退款工具链路（test_refund_tools）
+验证退款资格、创建与查询
+调用 check_refund_eligibility 断言可退且来源为数据库，再 create_refund 创建待审核退款并 query_refund 校验状态与状态文案。
+
+3. 投诉工具链路（test_complaint_tools）
+验证投诉分析与方案生成
+调用 analyze_complaint 分析物流投诉文本并断言语义类型与严重度，再 generate_solution 断言生成步骤与升级标记。
+
+4. 工单工具链路（test_ticket_tools）
+验证工单全流程与日志
+依次调用 create_ticket、assign_ticket、update_ticket、close_ticket，断言各阶段状态与优先级，并查询 Ticket/TicketLog 确认至少产生 3 条日志。
+"""
 
 from __future__ import annotations
 

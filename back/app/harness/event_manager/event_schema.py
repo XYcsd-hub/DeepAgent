@@ -2,6 +2,29 @@
 
 事件是 Harness 内部各模块解耦的主要手段：工具调用、任务状态、审批、
 生命周期变更都会以事件形式发布，前端通过 SSE 实时消费。
+
+核心功能：
+1. 事件类型枚举 EventTypeEnum：复用全局事件常量并补充 Harness 扩展事件。
+2. 时间工具：提供统一的 UTC 时间与 ISO 字符串。
+3. 事件构造：通过 make_event 生成带唯一 ID、来源与关联信息的事件字典。
+4. 事件校验：通过 is_event_dict 粗略校验事件结构是否合法。
+
+核心流程：
+1. 事件类型枚举（EventTypeEnum）
+统一事件类型常量
+复用 constants.EventType 的取值并补充 LIFECYCLE_CHANGED、MEMORY_UPDATED 等 Harness 扩展事件，提供 values 与 has 方法查询合法取值。
+
+2. 时间基准（utc_now / utc_now_iso）
+生成统一时间戳
+utc_now 返回当前 UTC datetime，utc_now_iso 将其转换为 ISO 格式字符串供事件 timestamp 字段使用。
+
+3. 事件构造（make_event）
+生成标准事件字典
+补齐唯一 id、type、source、correlation_id、session_id、timestamp 与 payload 字段，payload 缺省为空字典。
+
+4. 事件校验（is_event_dict）
+粗略结构判断
+判断对象是否为字典且包含字符串类型的 type 字段。
 """
 
 from __future__ import annotations
@@ -22,6 +45,7 @@ from app.core.constants import EventType
 EventDict = dict[str, Any]
 
 
+# 事件类型枚举：统一约束事件名称，避免各模块散落硬编码字符串
 class EventTypeEnum(str, Enum):
     """事件类型枚举（复用 constants.EventType 的取值）。"""
 
@@ -50,27 +74,32 @@ class EventTypeEnum(str, Enum):
     SKILL_LOADED = "skill.loaded"
     RUNTIME_STATUS = "runtime.status"
 
+    # 返回全部事件类型取值列表
     @classmethod
     def values(cls) -> list[str]:
         """返回全部事件类型取值。"""
         return [item.value for item in cls]
 
+    # 判断字符串是否属于已定义事件类型
     @classmethod
     def has(cls, value: str) -> bool:
         """判断给定字符串是否为合法事件类型。"""
         return value in cls.values()
 
 
+# 获取当前 UTC 时间
 def utc_now() -> datetime:
     """当前 UTC 时间（统一时间基准）。"""
     return datetime.now(timezone.utc)
 
 
+# 获取当前 UTC 时间的 ISO 字符串
 def utc_now_iso() -> str:
     """当前 UTC 时间的 ISO 字符串。"""
     return utc_now().isoformat()
 
 
+# 构造标准事件字典（补齐 ID、来源、时间等公共字段）
 def make_event(
     type: str,
     payload: dict[str, Any] | None = None,
@@ -98,6 +127,7 @@ def make_event(
     }
 
 
+# 粗略校验对象是否为合法事件字典
 def is_event_dict(value: Any) -> bool:
     """粗略校验对象是否为合法事件字典。"""
     return isinstance(value, dict) and isinstance(value.get("type"), str)

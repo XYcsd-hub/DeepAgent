@@ -1,4 +1,32 @@
-"""统一日志配置：请求 ID、敏感信息脱敏、控制台与滚动文件输出。"""
+"""
+统一日志配置：请求 ID、敏感信息脱敏、控制台与滚动文件输出。
+实现了四个核心功能：
+1. 统一日志格式：记录时间、日志等级、请求 ID、模块名称和日志内容。
+2. 请求 ID 追踪：给每条日志关联请求 ID，方便排查问题。
+3. 敏感信息脱敏：自动隐藏密码、Token、API Key 等信息。
+4. 日志输出管理：同时输出到控制台和日志文件，并支持日志文件自动轮转。
+
+核心流程：
+1. 日志上下文定义（request_id_var）
+传递请求 ID
+使用 ContextVar 保存当前请求 ID 默认 "-"，供日志过滤器在记录每条日志时读取。
+
+2. 敏感信息脱敏（redact_text）
+隐藏密码与令牌
+依次匹配并替换 Bearer 令牌、JWT、带引号的键值对、普通键值对以及连接串中的密码，输出脱敏后的文本。
+
+3. 日志过滤与格式化（RequestIdFilter / RedactingFormatter）
+补充请求 ID 并统一脱敏
+RequestIdFilter 把 request_id_var 写入 LogRecord；RedactingFormatter 在格式化完成后调用 redact_text。
+
+4. 日志系统初始化（setup_logging）
+配置控制台与滚动文件
+按 settings.log_level 设置根日志级别，添加带过滤器和脱敏格式器的控制台处理器与 RotatingFileHandler（10MB、5 个备份），目录不可写时降级为仅控制台，并降低 uvicorn/httpx 日志级别。
+
+5. 获取日志器（get_logger）
+按模块名取记录器
+get_logger 返回 logging.getLogger(name)，供各模块统一获取日志记录器。
+"""
 
 from __future__ import annotations
 

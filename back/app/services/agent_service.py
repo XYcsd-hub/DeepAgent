@@ -2,6 +2,29 @@
 
 24 表中没有 agent_configs，Agent 配置改为**进程内配置注册表**（可由代码/
 配置文件初始化），运行记录写入 ``agent_runs``。
+
+核心功能：
+1. 配置注册表：内置多个默认专业 Agent，支持通过 Redis 与进程内快照持久化恢复。
+2. 配置 CRUD：分页查询、详情获取、创建、更新与删除 Agent 配置。
+3. 运行 Agent：调用 AgentRunner 执行消息，并把运行记录与结果写入 agent_runs。
+4. 状态与任务：聚合 Agent 的生命周期、运行时与状态信息，以及查询 Agent 任务列表。
+
+核心流程：
+1. 注册表初始化（_seed_registry / _load_registry / _persist_registry）
+加载默认 Agent 配置
+模块加载时从 Redis 或进程内快照恢复配置并补齐默认专业 Agent；变更时序列化注册表并持久化，Redis 失败时保留进程内快照。
+
+2. 配置管理（list_agents / get_agent / create_agent / update_agent / delete_agent）
+维护 Agent 配置
+在进程内注册表中按类型与启用状态分页查询，校验名称唯一后创建、更新或删除配置并同步持久化。
+
+3. 运行 Agent（run_agent）
+执行并记录运行
+生成本次 run_id 与会话 ID，先写入 running 状态的 AgentRun，再调用 agent_runner.run 传入工具/技能配置，完成后回写成功/失败状态与结果。
+
+4. 状态与任务查询（agent_status / agent_tasks）
+聚合运行信息
+读取 lifecycle_manager、agent_runtime 与 state_manager 聚合生命周期、运行时与状态快照，并通过 task_service.list_tasks 查询该 Agent 的任务列表。
 """
 
 from __future__ import annotations
@@ -31,22 +54,29 @@ from app.services import task_service
 
 logger = logging.getLogger(__name__)
 
+# 配置注册表的并发读写锁（可重入锁）
 _registry_lock = threading.RLock()
+# 进程内 Agent 配置注册表：agent_id -> 配置字典
 _registry: dict[int, dict[str, Any]] = {}
+# 下一个可用的 Agent 自增 ID
 _next_id = 1
 # Redis 不可用时的进程内持久化快照（跨 _registry.clear() 保留）
 _persisted_snapshot: list[dict[str, Any]] = []
+# Redis 中保存配置注册表的键名
 _CONFIG_CACHE_KEY = "agent:config:registry"
 
 
+# 获取当前 UTC 时间
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# 生成 Agent 运行编号（TASK + 时间戳 + 随机后缀）
 def _make_run_id() -> str:
     return f"TASK{_utcnow():%Y%m%d%H%M%S}{uuid.uuid4().hex[:8].upper()}"
 
 
+# 默认内置的 Agent 配置列表（包含客服主控与各专业子 Agent）
 _DEFAULT_AGENTS: list[dict[str, Any]] = [
     {
         "name": "客服主控 Agent",
@@ -103,12 +133,14 @@ _DEFAULT_AGENTS: list[dict[str, Any]] = [
 ]
 
 
+# 把注册表序列化为可 JSON 写入的列表
 def _serialize_registry() -> list[dict[str, Any]]:
     """把注册表转换为可 JSON 序列化的列表。"""
     with _registry_lock:
         items = []
         for item in _registry.values():
             value = dict(item)
+            # 时间字段转为 ISO 字符串，便于 JSON 序列化
             for key in ("created_at", "updated_at"):
                 if isinstance(value.get(key), datetime):
                     value[key] = value[key].isoformat()
@@ -116,10 +148,12 @@ def _serialize_registry() -> list[dict[str, Any]]:
     return items
 
 
+# 持久化 Agent 配置注册表
 def _persist_registry() -> None:
     """持久化 Agent 配置：Redis 优先，进程内快照兜底。"""
     global _persisted_snapshot
     snapshot = _serialize_registry()
+    # 先保存进程内快照，保证 Redis 不可用时数据不丢失
     _persisted_snapshot = copy.deepcopy(snapshot)
     try:
         from app.database.redis.connection import get_redis
@@ -131,11 +165,13 @@ def _persist_registry() -> None:
         logger.warning("持久化 Agent 配置失败（使用进程内快照）: %s", exc)
 
 
+# 从 Redis 或进程内快照恢复 Agent 配置注册表
 def _load_registry() -> bool:
     """从 Redis 或进程内快照恢复注册表；返回是否加载到数据。"""
     global _next_id, _persisted_snapshot
     raw = None
     try:
+        # 优先从 Redis 读取配置快照
         from app.database.redis.connection import get_redis
 
         client = get_redis()
@@ -149,11 +185,13 @@ def _load_registry() -> bool:
             payload = json.loads(raw)
         except (TypeError, ValueError):
             payload = None
+    # Redis 无有效数据时回退到进程内快照
     if not isinstance(payload, list) or not payload:
         payload = copy.deepcopy(_persisted_snapshot)
     if not isinstance(payload, list) or not payload:
         return False
     loaded: dict[int, dict[str, Any]] = {}
+    # 过滤非法条目并按 id 重建注册表字典
     for item in payload:
         if not isinstance(item, dict) or item.get("id") is None:
             continue
@@ -161,6 +199,7 @@ def _load_registry() -> bool:
     if not loaded:
         return False
     with _registry_lock:
+        # 加锁替换内存注册表，并修正下一个自增 ID
         _registry.clear()
         _registry.update(loaded)
         _next_id = max(loaded) + 1
@@ -169,6 +208,7 @@ def _load_registry() -> bool:
     return True
 
 
+# 初始化 Agent 注册表：恢复持久化数据并补齐默认 Agent
 def _seed_registry() -> None:
     global _next_id
     with _registry_lock:
@@ -203,6 +243,7 @@ def _seed_registry() -> None:
             if added or loaded:
                 _persist_registry()
             return
+        # 注册表为空时写入全部默认 Agent
         now = _utcnow()
         for item in _DEFAULT_AGENTS:
             agent_id = _next_id
@@ -224,13 +265,16 @@ def _seed_registry() -> None:
         _persist_registry()
 
 
+# 模块加载时初始化默认 Agent 注册表
 _seed_registry()
 
 
+# 把注册表字典转换为输出模型
 def _to_out(item: dict[str, Any]) -> AgentConfigOut:
     return AgentConfigOut(**item)
 
 
+# 延迟加载 SupervisorAgent
 def _load_supervisor() -> Any:
     try:
         from app.agents.supervisor.supervisor_agent import get_supervisor_agent
@@ -244,6 +288,7 @@ def _load_supervisor() -> Any:
 # ---------------------------------------------------------------------------
 # 配置 CRUD（进程内）
 # ---------------------------------------------------------------------------
+# 分页查询 Agent 配置列表
 def list_agents(
     db: Any,
     *,
@@ -254,6 +299,7 @@ def list_agents(
 ) -> tuple[list[AgentConfigOut], int]:
     with _registry_lock:
         items = [dict(item) for item in _registry.values()]
+    # 按类型与启用状态过滤
     if agent_type:
         items = [item for item in items if item.get("agent_type") == agent_type]
     if is_enabled is not None:
@@ -264,6 +310,7 @@ def list_agents(
     return [_to_out(item) for item in items[start : start + page_size]], total
 
 
+# 按 ID 获取单个 Agent 配置
 def get_agent(db: Any, agent_id: int) -> AgentConfigOut:
     with _registry_lock:
         item = _registry.get(int(agent_id))
@@ -272,12 +319,15 @@ def get_agent(db: Any, agent_id: int) -> AgentConfigOut:
         return _to_out(dict(item))
 
 
+# 创建 Agent 配置
 def create_agent(db: Any, payload: AgentConfigCreate) -> AgentConfigOut:
     global _next_id
     now = _utcnow()
     with _registry_lock:
+        # 校验 Agent 名称唯一
         if any(item["name"] == payload.name for item in _registry.values()):
             raise ConflictError("Agent 名称已存在")
+        # 分配自增 ID 并写入注册表
         item = {
             "id": _next_id,
             **payload.model_dump(),
@@ -291,13 +341,16 @@ def create_agent(db: Any, payload: AgentConfigCreate) -> AgentConfigOut:
     return result
 
 
+# 更新 Agent 配置
 def update_agent(db: Any, agent_id: int, payload: AgentConfigUpdate) -> AgentConfigOut:
     with _registry_lock:
         item = _registry.get(int(agent_id))
         if item is None:
             raise NotFoundError(f"Agent 不存在: {agent_id}")
+        # 仅更新请求中显式传入的字段
         data = payload.model_dump(exclude_unset=True)
         new_name = data.get("name")
+        # 改名时检查名称是否与其他 Agent 冲突
         if new_name and any(
             other["name"] == new_name and other["id"] != item["id"]
             for other in _registry.values()
@@ -312,6 +365,7 @@ def update_agent(db: Any, agent_id: int, payload: AgentConfigUpdate) -> AgentCon
     return result
 
 
+# 删除 Agent 配置
 def delete_agent(db: Any, agent_id: int) -> dict[str, Any]:
     with _registry_lock:
         if int(agent_id) not in _registry:
@@ -324,11 +378,16 @@ def delete_agent(db: Any, agent_id: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 运行
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 运行
+# ---------------------------------------------------------------------------
+# 运行指定 Agent 并记录运行结果
 async def run_agent(
     db: Any, agent_id: int, payload: AgentRunRequest, user: Any = None
 ) -> dict[str, Any]:
     """运行 Agent：调用 SupervisorAgent，运行记录写入 agent_runs。"""
     agent = get_agent(db, agent_id)
+    # 生成运行 ID 与会话 ID（未指定会话时自动创建）
     run_id = _make_run_id()
     session_id = payload.session_id or f"agent:{agent.id}:{uuid.uuid4().hex[:12]}"
     started_at = _utcnow()
@@ -350,6 +409,7 @@ async def run_agent(
         status=TaskStatus.RUNNING,
         started_at=started_at,
     )
+    # 先写入运行记录，失败不阻断后续执行
     try:
         db.add(run)
         db.commit()
@@ -367,6 +427,7 @@ async def run_agent(
     try:
         from app.harness.runtime.agent_runner import agent_runner
 
+        # 调用 AgentRunner 执行消息；主控负责编排，专业 Agent 按配置过滤工具
         result = await agent_runner.run(
             payload.message,
             session_id=session_id,
@@ -398,6 +459,7 @@ async def run_agent(
             result = {"answer": str(result), "session_id": session_id}
     except Exception as exc:  # pragma: no cover - 依赖环境
         logger.warning("Agent 运行失败: %s", exc)
+        # 执行异常时记录失败状态并返回降级结果
         status = TaskStatus.FAILED
         error = str(exc)
         result = {
@@ -411,10 +473,12 @@ async def run_agent(
             "error": f"{type(exc).__name__}: {exc}",
         }
 
+    # 补充会话、任务号与耗时等通用字段
     result.setdefault("session_id", session_id)
     result.setdefault("task_no", run_id)
     result.setdefault("elapsed_ms", round((time.perf_counter() - started) * 1000, 2))
 
+    # 回写最终状态与结果到 agent_runs
     try:
         with session_scope() as session:
             row = session.execute(
@@ -441,12 +505,14 @@ async def run_agent(
 # ---------------------------------------------------------------------------
 # 状态与任务
 # ---------------------------------------------------------------------------
+# 汇总 Agent 的生命周期、运行时与状态快照
 def agent_status(db: Any, agent_id: int) -> dict[str, Any]:
     agent = get_agent(db, agent_id)
     lifecycle = None
     runtime: dict[str, Any] = {}
     state = None
 
+    # 按 id / 名称 / 前缀多种键尝试读取生命周期记录
     try:
         from app.harness.lifecycle import lifecycle_manager
 
@@ -458,6 +524,7 @@ def agent_status(db: Any, agent_id: int) -> dict[str, Any]:
     except Exception as exc:  # pragma: no cover
         logger.debug("读取生命周期状态失败: %s", exc)
 
+    # 读取全局运行时状态与快照
     try:
         from app.harness.runtime import agent_runtime
 
@@ -468,6 +535,7 @@ def agent_status(db: Any, agent_id: int) -> dict[str, Any]:
     except Exception as exc:  # pragma: no cover
         logger.debug("读取运行时状态失败: %s", exc)
 
+    # 读取该 Agent 自身的状态记录
     try:
         from app.harness.state_manager import state_manager
 
@@ -485,6 +553,7 @@ def agent_status(db: Any, agent_id: int) -> dict[str, Any]:
     }
 
 
+# 分页查询该 Agent 关联的任务列表
 def agent_tasks(
     db: Any, agent_id: int, *, page: int = 1, page_size: int = 10
 ) -> tuple[list[Any], int]:

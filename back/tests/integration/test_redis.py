@@ -1,4 +1,22 @@
-"""Redis 基础设施集成测试（独立 15 号库）。"""
+"""Redis 基础设施集成测试（独立 15 号库）。
+
+核心流程：
+1. 测试库配置（test_uses_test_database）
+确认独立 15 号库
+断言 settings.redis_database 等于 15。
+
+2. 连接健康检查（test_connection_healthy）
+验证 Redis 可连接
+先通过 _skip_if_unavailable 在不可用时跳过，再获取客户端并断言 ping 成功。
+
+3. 字符串与 JSON 读写（test_string_json_and_ttl）
+验证基础缓存与 TTL
+写入字符串并校验读取与 TTL，写入 JSON 后校验反序列化，最后删除键并断言不存在。
+
+4. 哈希、列表、集合与分布式锁（test_hash_list_set_lock）
+验证多数据结构与锁操作
+依次测试 hash 写入读取、定长 list 截断、set 成员、lock 获取/互斥/释放，最后 clear_prefix 清理测试键。
+"""
 
 from __future__ import annotations
 

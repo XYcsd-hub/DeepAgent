@@ -1,4 +1,26 @@
-"""任务执行器：按计划调度子 Agent，支持依赖分层与并行执行。"""
+"""
+Deep Agent / Harness 项目中的任务执行器（Executor），主要作用是：
+
+接收 Planner 制定的任务计划，按照步骤之间的依赖关系调度子 Agent，支持并行执行，并记录每个步骤的执行状态、结果和耗时。
+核心流程：
+1. 执行环境初始化（__init__ / execute）
+初始化执行上下文、步骤超时时间和执行跟踪器，为任务执行做好准备。
+
+2. 任务分层调度（execute）
+根据 Plan 中的步骤依赖关系进行分层，同一层无依赖的任务并发执行，不同层按顺序执行。
+
+3. 子 Agent 执行（_run_step）
+根据计划获取对应的子 Agent，构造执行上下文，调用 agent.handle() 完成具体任务。
+
+4. 异常处理与状态更新（_run_step / _transition）
+捕获步骤执行异常和超时，记录成功或失败状态，并同步子 Agent 生命周期。
+
+5. 事件推送（_emit）
+通过事件回调推送步骤执行状态和失败信息，供前端实时展示执行进度。
+
+6. 执行结果汇总（execute）
+汇总步骤结果、工具调用记录、执行状态和耗时，形成统一结果返回给上层。
+"""
 
 from __future__ import annotations
 
@@ -19,11 +41,13 @@ Emit = Callable[[str, dict[str, Any]], None]
 class Executor:
     """计划执行器：调用子 Agent 完成每个步骤，并记录执行进度。"""
 
+    # ------------------------------------------------------------------ 初始化
     def __init__(self, step_timeout: float | None = None) -> None:
         self.step_timeout = float(
             step_timeout or min(120, int(getattr(settings, "task_timeout_seconds", 300) or 300))
         )
 
+    # ------------------------------------------------------------------ 执行计划
     async def execute(
         self,
         plan: Plan,
@@ -69,7 +93,7 @@ class Executor:
             "elapsed_ms": elapsed_ms,
         }
 
-    # ------------------------------------------------------------------ 内部
+    # ------------------------------------------------------------------ 运行步骤
     async def _run_step(
         self,
         step: PlanStep,
@@ -170,6 +194,7 @@ class Executor:
             "duration_ms": duration_ms,
         }
 
+    # ------------------------------------------------------------------ 辅助方法
     @staticmethod
     def _transition(agent_name: str, target: str, detail: str) -> None:
         """同步子 Agent 生命周期（失败忽略，不影响业务执行）。"""
@@ -192,6 +217,7 @@ class Executor:
         except Exception as exc:  # pragma: no cover - 生命周期可选
             logger.debug("同步生命周期失败(%s): %s", agent_name, exc)
 
+    # ------------------------------------------------------------------ 获取子 Agent
     @staticmethod
     def _get_agent(name: str) -> Any | None:
         try:
@@ -202,6 +228,7 @@ class Executor:
             logger.warning("获取子 Agent 失败(%s): %s", name, exc)
             return None
 
+    # ------------------------------------------------------------------ 推送事件
     @staticmethod
     def _emit(emit: Emit | None, event_type: str, data: dict[str, Any]) -> None:
         """安全地推送流式事件。"""

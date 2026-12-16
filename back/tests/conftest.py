@@ -4,6 +4,27 @@
 - 测试库默认由 PG_URL 的库名追加 ``_test`` 得到，可用 TEST_DATABASE_URL 覆盖；
 - 每次测试会话先重置测试库 public schema，再执行 Alembic upgrade head；
 - 测试库名必须以 ``_test`` 结尾，Redis 测试库不得为 0，避免误触生产环境。
+
+核心流程：
+1. 测试环境隔离（模块导入）
+覆盖环境变量
+读取 .env 并计算 _test 后缀的测试库连接串，在导入 app 前写入 DATABASE_URL、APP_ENV=testing、LLM_PROVIDER=mock、Redis DB 15 及测试知识库/沙箱目录等环境变量。
+
+2. 会话级环境准备（prepare_environment / _create_database_if_missing / _reset_public_schema）
+重建测试库结构
+校验 Redis 为 15 号库，清理并重建知识库与沙箱目录，不存在则创建测试库，删除并重建 public schema 以防误触生产库。
+
+3. 迁移与种子数据（_run_migrations / seed_rbac）
+初始化库表与 RBAC
+调用 Alembic upgrade head 执行迁移，再调用 scripts.init_db.seed_rbac 写入角色、权限与管理员；随后清空 Redis 15 号库。
+
+4. 会话夹具（client / admin_token / auth_headers / seeded_*）
+提供复用测试数据
+创建 FastAPI TestClient，登录管理员生成认证头，并按需创建客户、订单、会话、物流等会话级共享数据。
+
+5. 函数夹具与清理（db_session / prepare_environment teardown）
+回滚与释放资源
+db_session 在用例后回滚并关闭会话；会话结束时关闭 Redis 连接并释放 PostgreSQL 引擎。
 """
 
 from __future__ import annotations
@@ -202,22 +223,55 @@ def seeded_customer(client: TestClient, auth_headers: dict) -> dict:
 def customer_headers(
     client: TestClient, auth_headers: dict, seeded_customer: dict
 ) -> dict[str, str]:
-    """注册 customer 角色账号并绑定到 seeded_customer。"""
+    """管理员创建 customer 角色账号并绑定到 seeded_customer。"""
     suffix = uuid.uuid4().hex[:8]
     username = f"pytestcust{suffix}"
-    register = client.post(
-        "/api/v1/auth/register",
-        json={"username": username, "password": "Passw0rd!", "email": f"{username}@example.com"},
+    created = client.post(
+        "/api/v1/users",
+        headers=auth_headers,
+        json={
+            "username": username,
+            "email": f"{username}@example.com",
+            "password": "Passw0rd!",
+            "user_type": "customer",
+            "role_codes": ["customer"],
+        },
     )
-    assert register.status_code in (200, 201), register.text
-    data = register.json()["data"]
+    assert created.status_code == 201, created.text
     bind = client.put(
         f"/api/v1/customers/{seeded_customer['id']}",
         headers=auth_headers,
-        json={"account_user_id": data["user"]["id"]},
+        json={"account_user_id": created.json()["data"]["id"]},
     )
     assert bind.status_code == 200, bind.text
-    return {"Authorization": f"Bearer {data['access_token']}"}
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": "Passw0rd!"},
+    )
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+
+
+@pytest.fixture()
+def customer_for_user(db_session):
+    """按账号 ID 查询注册时自动创建的客户档案（测试辅助）。"""
+    from sqlalchemy import select
+
+    from app.database.postgres.models import Customer
+
+    def _lookup(user_id: int) -> dict:
+        customer = db_session.execute(
+            select(Customer).where(Customer.account_user_id == user_id)
+        ).scalar_one_or_none()
+        assert customer is not None, f"用户 {user_id} 未绑定客户档案"
+        return {
+            "id": customer.id,
+            "customer_no": customer.customer_no,
+            "account_user_id": customer.account_user_id,
+            "customer_name": customer.customer_name,
+        }
+
+    return _lookup
 
 
 @pytest.fixture(scope="session")

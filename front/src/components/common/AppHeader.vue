@@ -10,15 +10,15 @@
     </div>
 
     <div class="app-header__right">
-      <!-- Agent 运行状态徽标 -->
-      <el-tooltip :content="runtimeTip" placement="bottom">
+      <!-- Agent 运行状态徽标（仅员工可见，避免客户角色请求员工接口） -->
+      <el-tooltip v-if="isStaff" :content="runtimeTip" placement="bottom">
         <div class="runtime-badge" :class="`runtime-badge--${runtimeState}`">
           <span class="dot" :class="runtimeDotClass"></span>
           <span class="runtime-badge__text">{{ runtimeText }}</span>
         </div>
       </el-tooltip>
 
-      <el-tooltip content="人工审批中心" placement="bottom">
+      <el-tooltip v-if="canViewApprovals" content="人工审批中心" placement="bottom">
         <el-badge :value="pendingApprovals" :hidden="!pendingApprovals" :max="99" class="header-badge">
           <el-button text circle @click="router.push('/permission/approvals')">
             <el-icon :size="17"><Bell /></el-icon>
@@ -42,10 +42,10 @@
             <el-dropdown-item command="profile">
               <el-icon><UserFilled /></el-icon>个人中心
             </el-dropdown-item>
-            <el-dropdown-item command="approvals">
+            <el-dropdown-item v-if="canViewApprovals" command="approvals">
               <el-icon><Stamp /></el-icon>审批中心
             </el-dropdown-item>
-            <el-dropdown-item command="harness" divided>
+            <el-dropdown-item v-if="isStaff" command="harness" divided>
               <el-icon><Setting /></el-icon>Harness 总览
             </el-dropdown-item>
             <el-dropdown-item command="logout" divided>
@@ -60,12 +60,13 @@
 
 <script setup>
 /** 白色顶栏：折叠按钮、面包屑、Agent 运行状态、审批角标、用户下拉。 */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import AppBreadcrumb from './AppBreadcrumb.vue'
 import * as harnessApi from '@/api/harness'
 import * as permissionApi from '@/api/permission'
+import { usePermission } from '@/composables/usePermission'
 import { useUserStore } from '@/stores/user'
 import { pickItems } from '@/utils/format'
 import { resolveStatus } from '@/utils/constants'
@@ -77,6 +78,12 @@ defineEmits(['toggle'])
 
 const router = useRouter()
 const userStore = useUserStore()
+const { isAdmin, isStaff, canAny } = usePermission()
+
+/** 与后端 ApprovalReader 一致：管理员或具备 monitor:read / ticket:assign 任一权限 */
+const canViewApprovals = computed(
+  () => isAdmin.value || canAny(['system:monitor:read', 'ticket:assign'])
+)
 
 const runtimeState = ref('offline')
 const runtimeText = ref('Agent 未连接')
@@ -95,6 +102,7 @@ const runtimeDotClass = computed(() => {
 
 /** 拉取 Runtime 状态（静默失败，不打断页面） */
 async function loadRuntime() {
+  if (!isStaff.value) return
   try {
     const runtime = await harnessApi.getRuntime({ silent: true })
     const running = Number(
@@ -125,6 +133,10 @@ async function loadRuntime() {
 
 /** 待审批数量（静默失败） */
 async function loadPendingApprovals() {
+  if (!canViewApprovals.value) {
+    pendingApprovals.value = 0
+    return
+  }
   try {
     const data = await permissionApi.listApprovals({ status: 'pending', page_size: 1 })
     pendingApprovals.value = Number(data?.total ?? pickItems(data).length ?? 0)
@@ -168,6 +180,14 @@ onMounted(() => {
     loadRuntime()
     loadPendingApprovals()
   }, 60000)
+})
+
+// 刷新后资料异步加载完成时，补拉一次员工专属状态
+watch(isStaff, (value) => {
+  if (value) loadRuntime()
+})
+watch(canViewApprovals, (value) => {
+  if (value) loadPendingApprovals()
 })
 
 onBeforeUnmount(() => {

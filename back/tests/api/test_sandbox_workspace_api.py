@@ -1,4 +1,21 @@
-"""沙箱工作区文件接口测试。"""
+"""沙箱工作区文件接口测试。
+
+核心流程：
+1. 文件上传列表下载删除（test_upload_list_download_delete_flow）
+验证工作区文件全流程
+用随机 session_id 构造工作区路径，上传 input/data.csv 断言 size=18，查询工作区断言 file_count=1，递归列出 input 断言包含该文件，下载断言内容一致，删除后 file_count=0。
+
+2. 默认上传路径与路径穿越（test_upload_defaults_to_input_filename / test_upload_rejects_path_traversal）
+验证上传路径规则
+不传 path 上传 notes.txt 断言保存为 input/notes.txt；传 path=../../evil.txt 断言返回 400。
+
+3. 异常场景与权限（test_download_missing_file_returns_404 / test_invalid_session_id_returns_400 / test_workspace_requires_staff）
+验证错误码与员工限制
+下载不存在文件断言 404，使用非法 session_id bad.session 断言 400，使用 customer_headers 访问工作区断言 403。
+
+4. 删除工作区（test_delete_workspace）
+验证工作区清理
+上传 a.txt 后 DELETE 工作区断言 deleted=True，再查询工作区断言 exists=False。"""
 
 from __future__ import annotations
 

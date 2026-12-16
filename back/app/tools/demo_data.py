@@ -1,12 +1,39 @@
-"""业务演示数据与轻量序列化辅助。
+"""业务演示数据与轻量序列化辅助模块。
 
-职责：
-1. 提供一套完整的客户 / 订单 / 支付 / 物流 / 退款 / 投诉 / 工单 / 政策 / FAQ 演示数据，
+职责与核心功能：
+1. 演示数据：提供一套完整的客户 / 订单 / 支付 / 物流 / 退款 / 投诉 / 工单 / 政策 / FAQ 演示数据，
    使系统在**没有数据库**的情况下也能完整演示智能客服对话；
-2. 提供 ORM 对象到 dict 的序列化函数，保证所有业务工具只返回可 JSON 序列化的 dict；
-3. 提供演示数据的查找函数，工具在数据库异常或查不到记录时回退到这里。
+2. 序列化：提供 ORM 对象到 dict 的序列化函数，保证所有业务工具只返回可 JSON 序列化的 dict；
+3. 数据查找：提供演示数据的查找函数，工具在数据库异常或查不到记录时回退到这里；
+4. 业务辅助：提供时间线拼装、物流异常分析、单号生成与关键词检索等轻量工具函数。
 
 注意：本模块只使用标准库，不依赖数据库连接，导入安全。
+
+核心流程：
+1. 演示数据定义（CUSTOMERS / ORDERS / PAYMENTS / LOGISTICS / REFUNDS / COMPLAINTS / TICKETS / POLICIES / FAQS）
+内置全量演示数据集
+在模块级提供客户、会员、订单、支付、物流、退款、投诉、工单、政策与 FAQ 示例数据。
+时间字段由 _days_ago / now / iso 生成，金额由 money 规范化为 float。
+
+2. 演示数据开关校验（demo_allowed / ensure_demo_allowed）
+控制回退边界
+读取配置 allow_demo_data 与 app_env，生产环境强制关闭演示回退。
+关闭时 ensure_demo_allowed 抛出 NotFoundError，禁止虚构业务数据。
+
+3. ORM 序列化（customer_to_dict / membership_to_dict / order_to_dict / complaint_to_dict 等）
+统一输出规范字段
+通过 _field 兼容 ORM 对象与演示 dict 两种字段来源。
+将各类业务对象转为 JSON 兼容 dict，并支持 build_order_timeline 拼装时间线。
+
+4. 演示数据查找与检索（find_customer / find_order / find_logistics / find_complaint / search_policies / search_faqs）
+工具层回退查询
+各 find_* 函数按单号、客户ID或关键词查找演示记录并做归属校验，返回深拷贝。
+search_policies / search_faqs 通过 _tokens 与 _overlap 计算关键词重合度排序返回。
+
+5. 业务辅助（analyze_logistics_abnormal / demo_order_detail / demo_logistics_detail / next_serial）
+供工具与子 Agent 复用
+analyze_logistics_abnormal 结合状态与事件时间判断物流异常并给出建议。
+demo_*_detail 组装完整详情，next_serial 生成当日流水单号。
 """
 
 from __future__ import annotations
@@ -21,13 +48,15 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 
+# 获取当前时间
 def now() -> datetime:
-    """当前 UTC 时间。"""
+    """当前 UTC 时间，统一使用带时区的 UTC，避免跨时区比较出错。"""
     return datetime.now(timezone.utc)
 
 
+# 时间转 ISO 字符串
 def iso(value: datetime | str | None) -> str | None:
-    """把 datetime 转成 ISO 字符串（None 原样返回）。"""
+    """把 datetime 转成 ISO 字符串（None 原样返回）；无时区的时间按 UTC 处理。"""
     if value is None:
         return None
     if isinstance(value, str):
@@ -37,24 +66,28 @@ def iso(value: datetime | str | None) -> str | None:
     return value.isoformat()
 
 
+# 金额规范化
 def money(value: Any) -> float:
-    """金额统一转 float，避免 Decimal 无法 JSON 序列化。"""
+    """金额统一转 float 并保留两位小数，避免 Decimal 无法 JSON 序列化。"""
     try:
         return round(float(value or 0), 2)
     except (TypeError, ValueError):
         return 0.0
 
 
+# 判断是否允许使用演示数据
 def demo_allowed() -> bool:
     """演示数据回退是否允许：需显式开启且非生产环境。"""
     try:
         from app.core.config import settings
 
+        # 生产环境强制关闭演示回退，防止虚构业务数据
         return bool(settings.allow_demo_data) and settings.app_env != "production"
     except Exception:  # pragma: no cover - 配置不可用时安全关闭
         return False
 
 
+# 校验演示数据回退权限
 def ensure_demo_allowed(subject: Any = None) -> None:
     """演示回退关闭时抛出明确的“数据不存在”失败，禁止虚构数据。"""
     if demo_allowed():
@@ -65,11 +98,15 @@ def ensure_demo_allowed(subject: Any = None) -> None:
     raise NotFoundError(f"数据不存在: {label or '未找到匹配记录'}")
 
 
+# 计算 N 天前的时间
 def _days_ago(days: int, hours: int = 0) -> datetime:
+    """返回当前时间往前推指定天数、小时数后的 UTC 时间，用于构造演示时间。"""
     return now() - timedelta(days=days, hours=hours)
 
 
+# 解析 ISO 时间字符串
 def _dt(text: str) -> datetime:
+    """把 ISO 格式的时间字符串解析为 datetime 对象。"""
     return datetime.fromisoformat(text)
 
 
@@ -77,6 +114,7 @@ def _dt(text: str) -> datetime:
 # 演示数据：客户 / 会员
 # ---------------------------------------------------------------------------
 
+# 演示客户数据（包含客户画像与会员等级字段）
 CUSTOMERS: list[dict[str, Any]] = [
     {
         "id": 1,
@@ -122,6 +160,7 @@ CUSTOMERS: list[dict[str, Any]] = [
     },
 ]
 
+# 演示会员等级权益配置（normal / silver / gold / platinum）
 MEMBERSHIPS: dict[str, dict[str, Any]] = {
     "normal": {
         "level": "normal",
@@ -176,6 +215,7 @@ MEMBERSHIPS: dict[str, dict[str, Any]] = {
 # 演示数据：订单 / 支付 / 物流
 # ---------------------------------------------------------------------------
 
+# 演示订单数据
 ORDERS: list[dict[str, Any]] = [
     {
         "id": 1001,
@@ -299,6 +339,7 @@ ORDERS: list[dict[str, Any]] = [
     },
 ]
 
+# 演示支付数据
 PAYMENTS: list[dict[str, Any]] = [
     {
         "id": 1,
@@ -346,6 +387,7 @@ PAYMENTS: list[dict[str, Any]] = [
     },
 ]
 
+# 演示物流数据（含物流轨迹事件）
 LOGISTICS: list[dict[str, Any]] = [
     {
         "id": 1,
@@ -424,6 +466,7 @@ LOGISTICS: list[dict[str, Any]] = [
 # 演示数据：退款 / 投诉 / 工单
 # ---------------------------------------------------------------------------
 
+# 演示退款数据
 REFUNDS: list[dict[str, Any]] = [
     {
         "id": 1,
@@ -461,6 +504,7 @@ REFUNDS: list[dict[str, Any]] = [
     },
 ]
 
+# 演示投诉数据
 COMPLAINTS: list[dict[str, Any]] = [
     {
         "id": 1,
@@ -492,6 +536,7 @@ COMPLAINTS: list[dict[str, Any]] = [
     },
 ]
 
+# 演示工单数据
 TICKETS: list[dict[str, Any]] = [
     {
         "id": 1,
@@ -533,6 +578,7 @@ TICKETS: list[dict[str, Any]] = [
 # 演示数据：知识（政策 / FAQ）
 # ---------------------------------------------------------------------------
 
+# 演示政策知识数据（无知识库时作为检索兜底）
 POLICIES: list[dict[str, Any]] = [
     {
         "title": "七天无理由退货政策",
@@ -589,6 +635,7 @@ POLICIES: list[dict[str, Any]] = [
     },
 ]
 
+# 演示 FAQ 数据
 FAQS: list[dict[str, Any]] = [
     {
         "question": "如何修改收货地址？",
@@ -636,8 +683,10 @@ FAQS: list[dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 
+# 统一读取字段值
 def _field(value: Any, *names: str, default: Any = None) -> Any:
     """从 ORM 对象或 dict 中读取字段（支持旧演示数据的键名）。"""
+    # 按候选字段名依次尝试，取第一个非 None 的值
     for name in names:
         if isinstance(value, dict):
             if name in value and value[name] is not None:
@@ -649,6 +698,7 @@ def _field(value: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+# 客户对象序列化
 def customer_to_dict(customer: Any) -> dict[str, Any]:
     """客户 ORM 对象 / 演示 dict → 24 表规范字段的 dict。"""
     return {
@@ -668,6 +718,7 @@ def customer_to_dict(customer: Any) -> dict[str, Any]:
     }
 
 
+# 会员权益序列化
 def membership_to_dict(
     level: str | None,
     customer: Any | None = None,
@@ -676,11 +727,13 @@ def membership_to_dict(
     total_spent: Any | None = None,
 ) -> dict[str, Any]:
     """会员等级 → 权益 dict，附带 customer_memberships 的当前状态。"""
+    # 优先使用会员表记录中的等级，其次使用入参 level，默认为普通会员
     effective_level = (
         _field(membership, "membership_level", "level")
         or level
         or "normal"
     )
+    # 深拷贝权益模板，避免调用方修改污染全局演示数据
     info = copy.deepcopy(
         MEMBERSHIPS.get(effective_level, MEMBERSHIPS["normal"])
     )
@@ -706,6 +759,7 @@ def membership_to_dict(
     return info
 
 
+# 支付对象序列化
 def payment_to_dict(payment: Any) -> dict[str, Any]:
     """支付 ORM 对象 / 演示 dict → payments 规范字段。"""
     return {
@@ -720,14 +774,17 @@ def payment_to_dict(payment: Any) -> dict[str, Any]:
     }
 
 
+# 物流对象序列化
 def logistics_to_dict(item: Any) -> dict[str, Any]:
     """物流 ORM 对象 / 演示 dict → logistics 规范字段。"""
+    # tracking_info 可能是 JSON 字段，这里兼容 dict / 缺失 / 非法类型
     info = _field(item, "tracking_info", default={}) or {}
     if not isinstance(info, dict):
         info = {}
     events = info.get("events")
     if not events:
         events = _field(item, "events", default=[]) or []
+    # 统一轨迹事件字段名，兼容 time/timestamp、description/status 两种历史命名
     events = [
         {
             "time": event.get("time") or event.get("timestamp"),
@@ -763,6 +820,7 @@ def logistics_to_dict(item: Any) -> dict[str, Any]:
     }
 
 
+# 订单对象序列化
 def order_to_dict(
     order: Any,
     *,
@@ -774,6 +832,7 @@ def order_to_dict(
     """订单 ORM 对象 / 演示 dict → orders + order_items + payments 规范字段。"""
     raw_items = items if items is not None else _field(order, "items", default=[])
     normalized_items: list[dict[str, Any]] = []
+    # 兼容 dict（演示数据/JSON）与 ORM 对象两种商品明细来源
     for item in raw_items or []:
         if isinstance(item, dict):
             quantity = int(item.get("quantity", item.get("qty", 1)) or 1)
@@ -802,6 +861,7 @@ def order_to_dict(
     raw_payments = payments if payments is not None else _field(order, "payments", default=[])
     normalized_payments = [payment_to_dict(payment) for payment in raw_payments or []]
 
+    # 推荐时间字段兼容 created_at 与演示数据的 placed_at
     created_at = _field(order, "created_at", "placed_at")
     return {
         "order_id": _field(order, "id", "order_id"),
@@ -824,6 +884,7 @@ def order_to_dict(
     }
 
 
+# 退款对象序列化
 def refund_to_dict(refund: Any) -> dict[str, Any]:
     """退款 ORM 对象 / 演示 dict → refunds 规范字段。"""
     return {
@@ -841,6 +902,7 @@ def refund_to_dict(refund: Any) -> dict[str, Any]:
     }
 
 
+# 投诉对象序列化
 def complaint_to_dict(complaint: Any) -> dict[str, Any]:
     """投诉 ORM 对象 / 演示 dict → complaints 规范字段。"""
     return {
@@ -861,6 +923,7 @@ def complaint_to_dict(complaint: Any) -> dict[str, Any]:
     }
 
 
+# 工单对象序列化
 def ticket_to_dict(ticket: Any) -> dict[str, Any]:
     """工单 ORM 对象 / 演示 dict → tickets 规范字段。"""
     return {
@@ -884,6 +947,7 @@ def ticket_to_dict(ticket: Any) -> dict[str, Any]:
     }
 
 
+# 拼装订单状态时间线
 def build_order_timeline(
     status: str,
     *,
@@ -895,6 +959,7 @@ def build_order_timeline(
     timeline: list[dict[str, Any]] = []
     first_time = iso(placed_at) or iso(created_at) or iso(now())
     timeline.append({"time": first_time, "status": "created", "description": "订单已创建"})
+    # 订单状态到展示文案的映射
     status_text = {
         "pending": ("pending_payment", "等待买家付款"),
         "pending_payment": ("pending_payment", "等待买家付款"),
@@ -910,6 +975,7 @@ def build_order_timeline(
         timeline.append(
             {"time": first_time, "status": status_text[0], "description": status_text[1]}
         )
+    # 追加物流轨迹事件，形成完整时间线
     if logistics is not None:
         info = _field(logistics, "tracking_info", default={}) or {}
         raw_events = info.get("events") if isinstance(info, dict) else None
@@ -933,6 +999,7 @@ def build_order_timeline(
 # ---------------------------------------------------------------------------
 
 
+# 查找演示客户
 def find_customer(
     *,
     customer_id: int | None = None,
@@ -955,6 +1022,7 @@ def find_customer(
     return None
 
 
+# 查找某客户的演示订单
 def find_customer_orders(customer_id: int) -> list[dict[str, Any]]:
     """某客户的演示订单列表（按时间倒序）。"""
     ensure_demo_allowed(customer_id)
@@ -965,6 +1033,7 @@ def find_customer_orders(customer_id: int) -> list[dict[str, Any]]:
     ]
 
 
+# 校验演示记录归属
 def _owned(record: dict[str, Any], customer_id: int | None) -> bool:
     """演示数据归属校验：未指定客户时放行，指定时必须匹配。"""
     if customer_id is None:
@@ -975,6 +1044,7 @@ def _owned(record: dict[str, Any], customer_id: int | None) -> bool:
         return False
 
 
+# 查找演示订单
 def find_order(
     *,
     order_no: str | None = None,
@@ -1015,6 +1085,7 @@ def find_order(
     return None
 
 
+# 按主键查找演示订单
 def find_order_by_id(order_id: int) -> dict[str, Any] | None:
     """按主键查找演示订单。"""
     ensure_demo_allowed(order_id)
@@ -1024,6 +1095,7 @@ def find_order_by_id(order_id: int) -> dict[str, Any] | None:
     return None
 
 
+# 查找演示物流
 def find_logistics(
     *,
     order_no: str | None = None,
@@ -1056,6 +1128,7 @@ def find_logistics(
     return None
 
 
+# 查找演示支付记录
 def find_payment(
     *, order_no: str | None = None, customer_id: int | None = None
 ) -> dict[str, Any] | None:
@@ -1073,6 +1146,7 @@ def find_payment(
     return None
 
 
+# 查找演示退款记录
 def find_refund(
     *,
     refund_no: str | None = None,
@@ -1100,6 +1174,7 @@ def find_refund(
     return None
 
 
+# 查找演示投诉记录
 def find_complaint(
     *,
     complaint_no: str | None = None,
@@ -1127,6 +1202,7 @@ def find_complaint(
     return None
 
 
+# 查找演示工单记录
 def find_ticket(
     *,
     ticket_no: str | None = None,
@@ -1150,6 +1226,7 @@ def find_ticket(
     return None
 
 
+# 检索演示政策
 def search_policies(query: str, top_k: int = 3) -> list[dict[str, Any]]:
     """在演示政策中做关键词匹配。"""
     ensure_demo_allowed(query)
@@ -1170,6 +1247,7 @@ def search_policies(query: str, top_k: int = 3) -> list[dict[str, Any]]:
     return results
 
 
+# 检索演示 FAQ
 def search_faqs(query: str, top_k: int = 3) -> list[dict[str, Any]]:
     """在演示 FAQ 中做关键词匹配。"""
     ensure_demo_allowed(query)
@@ -1190,6 +1268,7 @@ def search_faqs(query: str, top_k: int = 3) -> list[dict[str, Any]]:
     return results
 
 
+# 演示 dict 转属性对象
 def as_object(payload: dict[str, Any]) -> Any:
     """把演示 dict 包装成属性访问对象，复用 ORM 序列化函数。"""
 
@@ -1203,6 +1282,7 @@ def as_object(payload: dict[str, Any]) -> Any:
     return obj
 
 
+# 组装演示订单详情
 def demo_order_detail(order: dict[str, Any]) -> dict[str, Any]:
     """演示订单 → 完整订单 dict（含物流与状态时间线）。"""
     logistics = next(
@@ -1221,6 +1301,7 @@ def demo_order_detail(order: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+# 组装演示物流详情
 def demo_logistics_detail(item: dict[str, Any]) -> dict[str, Any]:
     """演示物流 → dict（附带订单摘要与异常判断）。"""
     data = logistics_to_dict(as_object(item))
@@ -1243,6 +1324,7 @@ def demo_logistics_detail(item: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+# 物流异常分析
 def analyze_logistics_abnormal(data: dict[str, Any]) -> dict[str, Any]:
     """根据物流状态给出异常判断与建议（工具与子 Agent 共用）。"""
     status = str(data.get("shipping_status") or data.get("status") or "").lower()
@@ -1275,12 +1357,14 @@ def analyze_logistics_abnormal(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# 生成演示业务单号
 def next_serial(prefix: str, existing: int = 0) -> str:
     """生成演示用业务单号，例如 ``TK202612030001``。"""
     stamp = now().strftime("%Y%m%d")
     return f"{prefix}{stamp}{existing + 1:04d}"
 
 
+# 中英文混合分词
 def _tokens(text: str) -> set[str]:
     """中英文混合分词：英文按词，中文按字 + 2-gram。"""
     text = (text or "").lower()
@@ -1292,6 +1376,7 @@ def _tokens(text: str) -> set[str]:
     return words
 
 
+# 计算关键词重合度
 def _overlap(tokens: set[str], text: str) -> float:
     """计算查询词与文本的重合度（0~1）。"""
     if not tokens:

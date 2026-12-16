@@ -1,4 +1,25 @@
-"""End-to-end Agent 对话链路测试（mock LLM，无需外部服务）。"""
+"""End-to-end Agent 对话链路测试（mock LLM，无需外部服务）。
+
+核心流程：
+1. 非流式对话补全（test_chat_completion）
+验证同步接口返回
+携带认证头 POST /api/v1/chat/completions，发送订单与物流咨询，断言状态码 200 且 data 中包含 answer 与 intent。
+
+2. SSE 流式对话（test_chat_stream_sse）
+验证流式事件序列
+使用 client.stream 请求 /api/v1/chat/stream，断言 content-type 为 text/event-stream，解析 data: 行的事件列表，断言存在 done 事件且其 data 含 answer。
+
+3. Supervisor 事件流（test_supervisor_stream_events）
+验证 Supervisor 事件类型
+获取 get_supervisor_agent，异步消费 agent.stream 的退款请求，断言事件类型包含 thinking 与 plan，且最后一个事件为 done。
+
+4. Harness 与工具能力接口（test_harness_endpoints / test_tools_endpoint / test_skill_list）
+验证平台能力查询
+依次访问 harness 的 overview/runtime/lifecycle/tools/skills/events/state 断言 200，查询 /api/v1/tools 断言工具数至少 19，查询 /api/v1/skills 断言技能数至少 5。
+
+5. 知识入库检索与列表信封（test_knowledge_flow / test_list_endpoints_envelope）
+验证知识流程与统一响应
+POST 文本知识文档后调用知识搜索断言 200，再遍历 agents/tasks/events/conversations/orders/tickets 列表，断言 code=0 且 data 含 items。"""
 
 from __future__ import annotations
 

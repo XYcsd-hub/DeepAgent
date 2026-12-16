@@ -1,4 +1,21 @@
-"""记忆写入与检索接线测试。"""
+"""记忆写入与检索接线测试。
+
+核心流程：
+1. 写入长期记忆（test_keyword_search_uses_local_memory）
+保存客户偏好
+调用 memory_manager.remember 以 customer/1 写入“客户偏好顺丰快递”并指定 scope=profile。
+
+2. 关键词检索验证（test_keyword_search_uses_local_memory）
+验证 local memory 检索
+通过 memory_manager.retriever.keyword_search 搜索“顺丰”，断言结果非空、首条内容含“顺丰”且 score 大于 0。
+
+3. 对话触发摘要记忆（test_chat_writes_summary_memory）
+验证对话记忆写入
+携带认证头向 /api/v1/chat/completions 发送查订单消息与 session_id=pytest-mem，断言 200 且 summary 或 short_term 中存在该会话记忆。
+
+4. 校验记忆快照（test_chat_writes_summary_memory）
+验证快照结构
+调用 memory_manager.snapshot()，断言 short_term 非空且返回字典包含 stats 字段。"""
 
 from __future__ import annotations
 

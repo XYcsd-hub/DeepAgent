@@ -1,4 +1,24 @@
-"""Redis 连接管理（显式连接池 + 不可用降级）。"""
+"""
+Redis 连接管理模块（显式连接池 + 不可用降级）。
+
+实现了三个核心功能：
+1. 懒加载连接：首次调用时创建连接池与客户端，并通过 ping 校验可用性。
+2. 健康检查：返回 Redis 是否可用及脱敏后的状态描述。
+3. 连接释放：关闭客户端、断开连接池并重置初始化状态。
+
+核心流程：
+1. 懒加载连接（get_redis）
+按需建立 Redis 连接
+首次调用时读取配置创建显式 ConnectionPool 与 Redis 客户端并执行 ping 校验；失败后置位 _init_failed，后续调用直接返回 None 触发降级。
+
+2. 健康检查（redis_health）
+探测 Redis 可用性
+调用 get_redis 获取客户端并执行 ping，返回健康状态布尔值与脱敏后的状态说明。
+
+3. 连接释放（close_redis）
+关闭资源并重置状态
+关闭客户端、断开连接池并重置 _pool、_client 与 _init_failed，允许下次调用重新初始化。
+"""
 
 from __future__ import annotations
 
@@ -9,16 +29,20 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# 全局连接池、客户端实例与初始化失败标记
 _pool: Any | None = None
 _client: Any | None = None
 _init_failed = False
 
 
+# 获取 Redis 客户端
 def get_redis() -> Any | None:
     """返回 Redis 客户端；不可用时返回 ``None``，由上层降级到内存实现。"""
     global _pool, _client, _init_failed
+    # 已有连接直接复用
     if _client is not None:
         return _client
+    # 之前初始化失败，直接降级
     if _init_failed:
         return None
     try:
@@ -35,6 +59,7 @@ def get_redis() -> Any | None:
             protocol=2,
         )
         client = redis.Redis(connection_pool=pool)
+        # ping 校验连接真实可用
         client.ping()
         _pool = pool
         _client = client
@@ -45,6 +70,7 @@ def get_redis() -> Any | None:
     return _client
 
 
+# Redis 健康检查
 def redis_health() -> tuple[bool, str]:
     """Redis 健康检查。对外只返回脱敏后的错误类型。"""
     client = get_redis()
@@ -58,6 +84,7 @@ def redis_health() -> tuple[bool, str]:
         return False, f"redis unhealthy ({type(exc).__name__})"
 
 
+# 关闭 Redis 连接
 def close_redis() -> None:
     """关闭客户端并释放连接池；允许下次调用重新初始化。"""
     global _pool, _client, _init_failed

@@ -3,6 +3,23 @@
 Revision ID: f56d734a5388
 Revises: 
 Create Date: 2026-12-03 18:41:54.802660
+
+核心流程：
+1. 版本元信息声明（revision / down_revision）
+定义初始迁移标识
+revision 为 f56d734a5388，down_revision 为 None，表示这是首个迁移版本，无前置依赖。
+
+2. 升级建表（upgrade / op.create_table）
+创建 24 张业务表
+按依赖顺序调用 op.create_table 创建知识库、权限、用户、客户、会话、订单、物流、消息、支付、工单、退款、投诉、Agent 运行/事件、工具执行日志等表。
+
+3. 索引创建（op.create_index）
+补充查询索引
+为各表的外键、状态、时间等字段调用 op.create_index 创建非唯一索引。
+
+4. 降级清理（downgrade / op.drop_table）
+回滚初始结构
+按依赖逆序调用 op.drop_index 与 op.drop_table 删除全部 24 张表及索引。
 """
 
 from typing import Sequence, Union

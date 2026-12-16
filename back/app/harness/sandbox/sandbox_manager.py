@@ -2,6 +2,12 @@
 
 对外只暴露 :meth:`SandboxManager.execute` 等方法；权限与审批属于
 ``ToolManager`` 的职责，本模块不感知角色。
+
+核心流程（execute）：
+1. 校验开关状态、代码非空且不超过字节上限、超时参数合法。
+2. 检查 Docker 可用性与本地镜像是否存在。
+3. 通过信号量限制并发执行数量，避免同时运行过多容器。
+4. 调用 ContainerRunner 执行，将基建异常统一转换为失败结果并记录统计。
 """
 
 from __future__ import annotations
@@ -20,9 +26,11 @@ from app.harness.sandbox.sandbox_result import SandboxResult
 logger = logging.getLogger(__name__)
 
 
+# 代码执行沙箱门面（线程安全，execute 永不抛异常）
 class SandboxManager:
     """代码执行沙箱门面（线程安全，``execute`` 永不抛异常）。"""
 
+    # 初始化门面（配置、Docker 提供者、容器执行器、并发信号量与统计计数）
     def __init__(
         self,
         config: SandboxConfig | None = None,
@@ -32,6 +40,7 @@ class SandboxManager:
         self._config = config or SandboxConfig.from_settings()
         self._provider = provider or DockerClientProvider()
         self._runner = runner or ContainerRunner(self._provider, self._config)
+        # 并发信号量：限制同时执行的沙箱容器数量
         self._semaphore = threading.BoundedSemaphore(
             max(1, int(self._config.max_concurrency))
         )
@@ -43,15 +52,18 @@ class SandboxManager:
             "timeout": 0,
         }
 
+    # 当前沙箱配置
     @property
     def config(self) -> SandboxConfig:
         return self._config
 
+    # 脱敏后的只读配置
     def config_dict(self) -> dict[str, Any]:
         """脱敏后的只读配置。"""
         return self._config.to_dict()
 
     # ------------------------------------------------------------------ 执行
+    # 在一次性容器中执行 Python 代码，任何异常都归一为失败结果
     def execute(
         self,
         code: str | None,
@@ -69,6 +81,7 @@ class SandboxManager:
         started = time.perf_counter()
         image_name = image or self._config.image
 
+        # 开关校验：沙箱或工作区未启用时直接返回基建错误
         if not self._config.enabled:
             return self._record(
                 self._infra("SANDBOX_DISABLED", "沙箱未启用", started, image_name)
@@ -80,6 +93,7 @@ class SandboxManager:
                 )
             )
 
+        # 代码校验：必须为非空字符串且 UTF-8 字节数不超过上限
         text = code if isinstance(code, str) else ""
         if not text.strip():
             return self._record(
@@ -95,6 +109,7 @@ class SandboxManager:
                 )
             )
 
+        # 超时参数校验与钳制
         try:
             timeout = self._config.resolve_timeout(timeout_seconds)
         except SandboxConfigError as exc:
@@ -102,6 +117,7 @@ class SandboxManager:
                 self._infra("INVALID_TIMEOUT", str(exc), started, image_name)
             )
 
+        # 执行前检查 Docker 是否可用
         available, detail = self._safe_available()
         if not available:
             return self._record(
@@ -113,6 +129,7 @@ class SandboxManager:
                 )
             )
 
+        # 执行前检查镜像是否已在本地存在
         if not self._safe_image_exists(image_name):
             return self._record(
                 self._infra(
@@ -123,6 +140,7 @@ class SandboxManager:
                 )
             )
 
+        # 获取并发名额；等待超时则返回繁忙错误
         if not self._semaphore.acquire(timeout=timeout + 2):
             return self._record(
                 self._infra(
@@ -139,8 +157,10 @@ class SandboxManager:
                 workspace_path=workspace_path,
                 image=image_name,
             )
+        # 基建异常转换为带错误码的失败结果
         except SandboxError as exc:
             result = self._infra(exc.code, exc.message, started, image_name)
+        # 其它未知异常兜底
         except Exception as exc:  # pragma: no cover - 兜底
             logger.warning("沙箱执行异常: %s", exc)
             result = self._infra(
@@ -160,12 +180,14 @@ class SandboxManager:
         return self._record(result)
 
     # ------------------------------------------------------------------ 状态
+    # 沙箱运行状态快照（Docker 不可用时如实报告，不抛异常）
     def status(self) -> dict[str, Any]:
         """沙箱运行状态快照（Docker 不可用时如实报告，不抛异常）。"""
         available, detail = self._safe_available()
         image_present = False
         workspace_present = False
         running = 0
+        # Docker 可用时才检查镜像与运行中容器数量
         if available:
             image_present = self._safe_image_exists(self._config.image)
             workspace_present = self._safe_image_exists(
@@ -191,11 +213,13 @@ class SandboxManager:
             "stats": self.stats(),
         }
 
+    # 累计执行统计
     def stats(self) -> dict[str, int]:
         """累计执行统计。"""
         with self._stats_lock:
             return dict(self._stats)
 
+    # 回收带沙箱标签的残留容器；异常时视为回收 0 个
     def cleanup_orphans(self) -> int:
         """回收带沙箱标签的残留容器；任何异常都视为回收 0 个。"""
         try:
@@ -205,6 +229,7 @@ class SandboxManager:
             return 0
 
     # ------------------------------------------------------------------ 内部
+    # 记录一次执行统计（总数、成功/失败、超时）
     def _record(self, result: SandboxResult) -> SandboxResult:
         with self._stats_lock:
             self._stats["total"] += 1
@@ -216,6 +241,7 @@ class SandboxManager:
                 self._stats["timeout"] += 1
         return result
 
+    # 快速构造沙箱基建错误结果
     def _infra(
         self,
         code: str,
@@ -230,12 +256,14 @@ class SandboxManager:
             image=image or self._config.image,
         )
 
+    # 安全探测 Docker 可用性（异常时返回不可用）
     def _safe_available(self) -> tuple[bool, str]:
         try:
             return self._provider.available()
         except Exception as exc:  # pragma: no cover - provider 已兜底
             return False, str(exc)
 
+    # 安全检查本地镜像是否存在（异常时返回 False）
     def _safe_image_exists(self, image: str | None = None) -> bool:
         try:
             return bool(
@@ -244,6 +272,7 @@ class SandboxManager:
         except Exception:  # pragma: no cover - provider 已兜底
             return False
 
+    # 安全统计运行中沙箱容器数量（异常时返回 0）
     def _safe_running_count(self) -> int:
         try:
             return int(self._provider.running_count())

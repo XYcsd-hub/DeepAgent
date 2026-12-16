@@ -1,4 +1,26 @@
-"""订单 / 物流工具集成测试（24 表结构）。"""
+"""订单 / 物流工具集成测试（24 表结构）。
+
+核心流程：
+1. 准备订单与物流数据（_seed_order）
+创建客户、订单与物流记录
+通过 OrderService 与 LogisticsService 写入待支付订单及在途物流，返回订单号、物流单号与物流 ID。
+
+2. 客户范围校验（test_tools_enforce_customer_scope）
+验证工具按客户过滤
+查询订单所属客户并创建其他客户，断言 get_order 与 get_tracking_info 在他人 customer_id 下返回 found=False。
+
+3. 订单查询（test_get_order_tool）
+验证订单详情读取
+调用 get_order 断言 found、source=database、状态、商品小计、支付方式、收货地址与关联物流。
+
+4. 订单修改与取消（test_modify_and_cancel_order_tools）
+验证地址修改与取消流程
+先 modify_order 修改收货地址，再 cancel_order 取消订单，最后 get_order 断言状态为 cancelled 且备注含取消原因。
+
+5. 物流查询与异常上报（test_logistics_tools）
+验证物流轨迹与异常标记
+调用 get_tracking_info 读取轨迹，再 report_logistics_issue 上报破损，断言状态变为 delayed、is_abnormal 为真且新增异常事件。
+"""
 
 from __future__ import annotations
 

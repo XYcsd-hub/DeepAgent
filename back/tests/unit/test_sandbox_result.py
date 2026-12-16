@@ -1,4 +1,22 @@
-"""沙箱结果对象与输出截断单元测试。"""
+"""沙箱结果对象与输出截断单元测试。
+
+核心流程：
+1. 短文本截断（test_truncate_output_keeps_short_text）
+验证不超限原样返回
+调用 truncate_output 处理 b"hello" 与 limit=10，断言文本为 hello 且 truncated=False。
+
+2. ASCII 与多字节截断（test_truncate_output_cuts_ascii_and_marks / test_truncate_output_handles_multibyte_without_crash）
+验证按字节裁剪与 UTF-8 安全
+断言超长 ASCII 被裁到 limit 并标记 truncated，中文内容在字节限制内尽量保留有效字符且不崩溃。
+
+3. 非法字节解码（test_truncate_output_decodes_invalid_bytes）
+验证容错解码
+传入含无效字节 b"\xff\xfeok" 的输入，断言结果包含 ok 且未截断。
+
+4. 结果序列化与错误工厂（test_result_to_dict_contains_standard_fields / test_infrastructure_error_result_has_code_and_message）
+验证标准字段与基础设施错误
+断言 to_dict 包含 success/stdout/stderr/exit_code/timed_out/truncated/duration_ms/image/error_code，并验证 infrastructure_error 设置 success=False 与错误码消息。
+"""
 
 from __future__ import annotations
 

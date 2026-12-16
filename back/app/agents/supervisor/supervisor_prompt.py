@@ -1,4 +1,27 @@
-"""主控 Agent 提示词与流程常量（配合 ``supervisor_agent`` 使用）。"""
+"""主控 Agent 提示词与流程常量（配合 ``supervisor_agent`` 使用）。
+
+主要职责：
+1. 定义主控 Agent（Supervisor）的角色、职责、调度原则与输出要求。
+2. 维护流式思考阶段的提示语与流式事件类型映射。
+3. 组装主控 Agent 的完整系统提示词。
+
+核心流程：
+1. 定义主控提示词（SUPERVISOR_PROMPT）。
+设定调度官角色与原则
+声明主控智能体的职责、调度原则与面向客户的输出要求。
+
+2. 维护思考阶段提示语（THINKING_MESSAGES）。
+提供流式进度文案
+为 start、intent、plan、execute、reflect、answer 阶段定义展示给用户的提示语模板。
+
+3. 定义事件类型映射（STREAM_EVENT_TYPES / EVENT_TYPE_MAP）。
+映射流式事件与总线事件
+列出契约固定事件类型，并将 thinking、plan、tool_call、tool_result、message 映射到事件总线事件类型。
+
+4. 组装主控系统提示词（build_supervisor_system_prompt）。
+按意图与约束拼接
+以 SUPERVISOR_PROMPT 和 build_system_prompt() 为基础，按需追加当前意图说明与额外约束。
+"""
 
 from __future__ import annotations
 
@@ -6,6 +29,7 @@ from app.agents.prompts.customer_service_prompt import INTENT_LABELS
 from app.agents.prompts.system_prompt import build_system_prompt
 from app.core.constants import EventType
 
+# 主控 Agent 的系统提示词模板
 SUPERVISOR_PROMPT = """你是客服团队的主控调度官（Supervisor）。
 
 ## 你的职责
@@ -49,6 +73,7 @@ EVENT_TYPE_MAP: dict[str, str] = {
 }
 
 
+# 组装主控 Agent 的系统提示词（按需拼接当前意图与额外约束）
 def build_supervisor_system_prompt(intent: str | None = None, extra: str | None = None) -> str:
     """组装主控 Agent 系统提示词。"""
     sections = [SUPERVISOR_PROMPT, build_system_prompt()]

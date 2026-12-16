@@ -1,4 +1,26 @@
-"""沙箱配置单元测试。"""
+"""沙箱配置单元测试。
+
+核心流程：
+1. 默认配置（test_default_config_is_enabled_with_local_image）
+验证沙箱默认参数
+断言默认启用、镜像为 python:3.12.16-bookworm、超时 10/30 秒、并发 2 且默认禁网。
+
+2. 从设置读取沙箱字段（test_from_settings_reads_sandbox_fields）
+验证 Settings 映射
+使用桩对象提供 sandbox_* 字段调用 from_settings，断言各字段正确映射。
+
+3. 非法值回退（test_from_settings_falls_back_on_invalid_values）
+验证配置兜底
+当镜像为空白且数值非法时，断言 from_settings 回退到默认配置值。
+
+4. 超时解析与校验（test_resolve_timeout_defaults_and_clamps / test_resolve_timeout_rejects_invalid_values）
+验证超时边界
+断言 None 用默认值、超上限被钳制，且 0、负数、浮点、字符串与布尔值触发 SandboxConfigError。
+
+5. 工作区配置（test_workspace_defaults / test_workspace_root_resolves_absolute_dir / test_workspace_ttl_seconds / test_from_settings_reads_workspace_fields）
+验证工作区参数
+断言工作区默认启用与镜像/目录/配额默认值、绝对路径解析、TTL 秒换算以及 from_settings 读取 workspace 字段。
+"""
 
 from __future__ import annotations
 

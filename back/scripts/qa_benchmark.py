@@ -2,6 +2,27 @@
 
 使用测试库与 mock LLM，不触碰业务库。运行：
     .venv/Scripts/python.exe scripts/qa_benchmark.py
+
+核心流程：
+1. 测试环境准备（模块导入）
+切换到测试库与 mock 配置
+从 .env 读取 PG_URL，将数据库名设为 _test 后缀，并设置 APP_ENV=testing、LLM_PROVIDER=mock、REDIS_DATABASE=15 等环境变量后再导入应用。
+
+2. 登录与样本获取（main / TestClient）
+建立认证上下文
+通过 /api/v1/auth/login 登录管理员获取 Bearer Token，并查询订单列表取得首条订单 ID 用于详情接口测速。
+
+3. 接口延迟与 SQL 计数（_measure / _count_queries）
+采集性能指标
+对客户、订单、工单、监控、知识检索等接口预热后重复测量，统计 mean/p50/p95/min/max 延迟，并通过 SQLAlchemy 事件监听统计查询次数。
+
+4. 并发压测（ThreadPoolExecutor）
+评估吞吐能力
+使用 8 线程并发发送 40 次订单列表请求，统计耗时、吞吐量 rps 与状态码分布。
+
+5. Agent 对话基准（/api/v1/chat/completions）
+测量对话耗时
+在 mock LLM 下多次调用聊天接口，记录响应耗时、意图、工具调用数、回答长度与 usage，并输出 JSON 报告。
 """
 
 from __future__ import annotations

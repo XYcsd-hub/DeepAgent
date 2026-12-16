@@ -1,4 +1,18 @@
-"""ToolExecutor 对标准结果信封的处理。"""
+"""ToolExecutor 对标准结果信封的处理。
+
+核心流程：
+1. 构造工具规格（_spec）
+包装测试函数
+将测试函数包装为名为 sample 的 ToolSpec 供 ToolExecutor 执行。
+
+2. 标准结果信封透传（test_standard_result_envelope_is_passed_through）
+验证不二次包装
+工具函数直接返回 error_result，断言执行结果保留 tool/success/error 原值。
+
+3. 普通字典包装（test_plain_dict_is_still_wrapped_as_success）
+验证兼容既有约定
+工具函数返回普通 dict，断言执行结果 success=True 且 data 为原字典。
+"""
 
 from __future__ import annotations
 

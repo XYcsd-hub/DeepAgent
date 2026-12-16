@@ -1,4 +1,25 @@
-"""会话 / 消息接口测试（conversations + messages）。"""
+"""会话 / 消息接口测试（conversations + messages）。
+
+核心流程：
+1. 自动建会话并落库消息（test_complete_auto_creates_conversation）
+验证无 conversation_id 对话
+带随机 session_id 调用 /chat/completions 断言返回 conversation_id，查询会话详情断言 session_id 与标题，查询消息列表断言至少两条且首条为用户问题、包含 assistant 回复。
+
+2. 空标题回填与标题生成（test_existing_conversation_without_title_gets_backfilled / test_make_title_collapses_whitespace_and_truncates）
+验证会话标题规则
+先创建空标题会话再发起对话断言标题回填为问题文本；直接调用 _make_title 断言压缩空白、200 字符截断为 40 且空串返回空。
+
+3. 流式事件携带会话（test_stream_done_includes_conversation_id）
+验证 SSE done 字段
+stream 请求 /chat/stream 解析 data 行，取 type=done 事件断言 data 含 conversation_id，并查询该会话消息数至少为 2。
+
+4. 会话消息 CRUD（test_conversation_and_messages）
+验证会话与消息接口
+创建指定 session_id/title/channel 的会话断言字段与默认 active 状态，通过 chat_service.persist_message 写入用户与助手消息后查询列表、详情与消息，断言序号、sender_type、metadata 与 tool_calls，最后 DELETE 断言会话 closed。
+
+5. 会话隔离与重复会话（test_conversation_isolation / test_duplicate_session_id）
+验证用户隔离与唯一约束
+管理员为两个用户建会话，用户 A 的列表仅含自己的会话，访问 B 的会话与消息返回 403，为客户建会话时 user_id 被强制为自己；重复创建相同 session_id 断言 409。"""
 
 from __future__ import annotations
 

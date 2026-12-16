@@ -2,6 +2,27 @@
 
 使用 logistics 表：logistics_no / shipping_status / tracking_info（JSONB）。
 支持运单号、订单号或客户ID查询。
+
+核心流程：
+1. 参数与权限校验（@tool / get_tracking_info）
+校验查询条件
+装饰器声明 logistics:read 权限与低风险，参数支持 tracking_no、order_no、customer_id。
+三者至少提供一个，否则返回 found=False 的提示。
+
+2. 数据库查询（session_scope / get_tracking_info）
+读取物流与订单
+优先按运单号匹配 logistics 记录，否则按订单号或客户ID查找最近订单及其物流。
+校验订单归属避免越权，并序列化物流、订单摘要与异常分析结果。
+
+3. 演示数据回退（demo_data.find_logistics / demo_data.demo_logistics_detail）
+数据库异常时降级
+数据库异常或未找到时调用 demo_data.find_logistics 按条件查找并做归属校验。
+调用 demo_data.demo_logistics_detail 组装订单摘要与异常判断，标注 source 为 demo。
+
+4. 返回标准结果（get_tracking_info）
+统一输出字典
+命中时返回包含 found、source、承运商、运单号、状态、轨迹事件与 abnormal_analysis 的字典。
+未找到时返回 found=False 与提示信息。
 """
 
 from __future__ import annotations
@@ -19,6 +40,7 @@ from app.tools import demo_data
 logger = logging.getLogger(__name__)
 
 
+# 查询物流轨迹工具
 @tool(
     name="get_tracking_info",
     description=(
@@ -43,7 +65,15 @@ def get_tracking_info(
     order_no: str | None = None,
     customer_id: int | None = None,
 ) -> dict[str, Any]:
-    """查询物流轨迹，返回 dict。"""
+    """查询物流轨迹，返回 dict。
+
+    参数：
+        tracking_no：快递运单号（可选）。
+        order_no：订单号（可选）。
+        customer_id：客户ID（可选，查询该客户最近订单的物流）。
+    返回承运商、运单号、状态、轨迹事件与异常分析结果。
+    """
+    # 至少提供一个查询条件
     if not tracking_no and not order_no and customer_id is None:
         return {
             "found": False,
@@ -51,9 +81,11 @@ def get_tracking_info(
             "source": "demo",
         }
     try:
+        # 优先通过数据库查询
         with session_scope() as session:
             logistics = None
             order = None
+            # 1. 优先按运单号直接匹配物流记录
             if tracking_no:
                 logistics = (
                     session.execute(
@@ -64,6 +96,7 @@ def get_tracking_info(
                     .scalars()
                     .first()
                 )
+            # 2. 否则按订单号/客户ID找到订单，再查其最近一条物流
             if logistics is None:
                 order_stmt = select(Order)
                 if customer_id is not None:
@@ -89,6 +122,7 @@ def get_tracking_info(
                 raise LookupError("物流记录不存在")
             if order is None:
                 order = session.get(Order, logistics.order_id)
+            # 校验订单归属，避免通过运单号越权查询他人物流
             if (
                 customer_id is not None
                 and order is not None
@@ -107,6 +141,7 @@ def get_tracking_info(
                 if order is not None
                 else None
             )
+            # 附加订单摘要与异常分析
             data["abnormal_analysis"] = demo_data.analyze_logistics_abnormal(data)
             data["found"] = True
             data["source"] = "database"
@@ -116,6 +151,7 @@ def get_tracking_info(
         if not isinstance(exc, LookupError):
             logger.warning("get_tracking_info 查询数据库失败，回退演示数据: %s", exc)
 
+    # 数据库不可用或未找到时回退演示数据
     item = demo_data.find_logistics(
         tracking_no=tracking_no, order_no=order_no, customer_id=customer_id
     )

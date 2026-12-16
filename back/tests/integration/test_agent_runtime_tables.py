@@ -1,4 +1,22 @@
-"""Agent 运行期 24 表验证：agent_runs / agent_events / tool_execution_logs。"""
+"""Agent 运行期 24 表验证：agent_runs / agent_events / tool_execution_logs。
+
+核心流程：
+1. 创建任务与运行记录（_create_task / test_task_uses_agent_runs）
+验证任务落到 agent_runs
+调用 task_service.create_task 创建 auto_run=False 任务，断言返回 task_no，并在 agent_runs 中查到 supervisor 运行记录及输入元数据。
+
+2. 事件发布与查询（test_events_use_agent_events）
+验证事件落到 agent_events
+创建任务后通过 event_manager.publish 发布 task.started 事件，断言 agent_events 行数并调用 monitor_service.list_events_from_db 校验事件类型。
+
+3. 工具执行日志（test_tool_execution_logs）
+验证工具调用落到 tool_execution_logs
+以 run_id 调用 tool_manager.execute 执行 get_order，断言返回工具名并在 tool_execution_logs 中统计到对应执行日志。
+
+4. 废弃表检查与降级存储（test_memory_and_approval_do_not_use_legacy_tables）
+确认不再使用旧表
+断言 Base.metadata 不含 memories 与 approvals，再验证 memory_manager 长期记忆增查删以及 approval_manager 申请与审批流程。
+"""
 
 from __future__ import annotations
 

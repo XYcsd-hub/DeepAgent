@@ -1,4 +1,17 @@
-"""投诉自助创建、跟踪与处理方案。"""
+"""投诉自助创建、跟踪与处理方案。
+
+核心流程：
+1. 客户自助创建投诉（test_customer_can_create_complaint）
+忽略伪造 customer_id
+使用 customer_headers 和 seeded_customer 夹具 POST /api/v1/complaints，请求体刻意传入 customer_id=999999，断言 201 且返回 customer_id 为当前登录客户 id。
+
+2. 关联工单并跟踪（test_complaint_tracking_returns_ticket_progress）
+验证进度与日志
+通过认证头创建投诉与对应工单，GET /api/v1/complaints/{id}/tracking，断言返回的 ticket.id 匹配、logs 非空且 progress.status 属于 open/assigned/in_progress。
+
+3. 生成投诉处理方案（test_generate_complaint_solution）
+验证建议输出
+创建投诉后 POST /api/v1/complaints/{id}/solution，断言 200 且 data.suggestions 非空。"""
 
 from fastapi.testclient import TestClient
 

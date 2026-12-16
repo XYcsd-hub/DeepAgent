@@ -3,6 +3,37 @@
 职责：会话/消息的持久化（数据库不可用时降级到进程内存储）、调用
 ``SupervisorAgent`` 完成一次性对话与流式对话，并负责 SSE 事件源的产出。
 底层 Agent/Harness 组件按需延迟导入，缺失时不影响本模块导入。
+
+核心业务流程：
+1. 会话范围校验：根据当前用户与请求中的会话/客户信息，校验归属与访问权限。
+2. 会话管理：创建、分页查询、查看详情、关闭会话，数据库不可用时读写进程内会话。
+3. 消息落库：将用户消息、助手回复（含工具调用与元数据）写入 messages 表或内存。
+4. 对话执行：
+   - 非流式：调用 AgentRunner 执行一次完整对话，失败时返回降级回复；
+   - 流式：以异步生成器产出 SSE 事件，实时转发 message/done/error 事件。
+5. 幂等保护：支持 idempotency_key，重复请求可重放首次结果或提示处理中。
+6. 事件发布：对话完成后向事件管理器发布 message.created 事件。
+
+核心流程：
+1. 会话范围校验（_resolve_chat_scope / assert_conversation_access / prevalidate_chat_request）
+确认访问权限
+结合请求中的 conversation_id/session_id/customer_id 与当前用户角色，校验会话归属与客户归属；非员工用户只能访问本人会话与客户数据。
+
+2. 会话与消息管理（create_conversation / list_conversations / get_conversation / list_messages / close_conversation / persist_message）
+读写会话数据
+优先读写 conversations 与 messages 表，database_ready 探测数据库不可用时降级到 _memory_conversations 与 _memory_messages，消息按 message_no 递增写入并记录工具调用元数据。
+
+3. 非流式对话（complete / _ensure_conversation）
+执行完整对话
+用 _ensure_conversation 自动建会话，经 idempotency_store.begin 做幂等检查，写入用户消息与 agent_runs 运行记录，调用 agent_runner.run 执行，失败时通过 _fallback_result 返回降级回复并持久化助手消息。
+
+4. 流式对话（stream_events / _normalize_stream_event）
+产出 SSE 事件流
+幂等命中时直接产出提示与 done 事件；未命中时消费 agent_runner.stream 的异步事件流，规范化后透传 message/done/error 事件，结束时回写运行记录与幂等结果并持久化助手回复。
+
+5. 事件发布（_load_event_manager）
+广播消息事件
+非流式对话完成后尝试向 event_manager.publish 发布 message.created 事件，包含会话、意图与答案长度，发布失败静默忽略。
 """
 
 from __future__ import annotations
@@ -51,10 +82,12 @@ _db_state: bool | None = None
 _db_checked_at = 0.0
 
 
+# 探测数据库是否可用
 def database_ready(force: bool = False) -> bool:
     """探测数据库是否可用（带 TTL 缓存），不可用时调用方应走降级逻辑。"""
     global _db_state, _db_checked_at
     now = time.monotonic()
+    # 缓存未过期时直接复用上次探测结果，避免每次请求都等待连接超时
     if not force and _db_state is not None and (now - _db_checked_at) < _DB_CHECK_TTL:
         return _db_state
     _db_checked_at = now
@@ -68,22 +101,27 @@ def database_ready(force: bool = False) -> bool:
     return _db_state
 
 
+# 获取当前 UTC 时间
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# 获取 ISO 格式的当前时间字符串
 def _iso_now() -> str:
     return _utcnow().isoformat()
 
 
+# 生成新的会话标识
 def _make_session_id() -> str:
     return f"conv-{_utcnow():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
 
 
+# 判断用户是否为内部员工（管理员/主管/客服/工单处理员）
 def _is_staff(user: Any) -> bool:
     return bool(set(user_roles(user)) & set(Roles.STAFF))
 
 
+# 计算用户的有效角色（按权限从高到低取第一个匹配项）
 def _effective_role(user: Any) -> str:
     """按最高权限角色返回工具执行角色；未知角色按 customer 处理。"""
     roles = set(user_roles(user))
@@ -99,6 +137,7 @@ def _effective_role(user: Any) -> str:
     return Roles.CUSTOMER
 
 
+# 解析并校验会话/客户访问范围
 def _resolve_chat_scope(
     db: Any, request: ChatRequest, user: Any
 ) -> tuple[str, int | None, int | None, str]:
@@ -111,6 +150,7 @@ def _resolve_chat_scope(
 
     conversation = None
     if conversation_id is not None:
+        # 指定了会话 ID：必须能校验会话归属，数据库不可用时拒绝
         if db is None:
             raise ForbiddenError("无法校验会话归属")
         conversation = get_conversation(db, conversation_id)
@@ -133,6 +173,7 @@ def _resolve_chat_scope(
             raise ForbiddenError("会话与客户不匹配")
 
     if not _is_staff(user):
+        # 非员工用户只能绑定自己的客户数据
         own_customer_id = None
         if db is not None:
             from app.services.customer_service import CustomerService
@@ -145,20 +186,24 @@ def _resolve_chat_scope(
     return session_id, conversation_id, customer_id, role
 
 
+# 建立 SSE 流之前的准入校验
 def prevalidate_chat_request(db: Any, request: ChatRequest, user: Any) -> None:
     """在建立 SSE 流之前校验会话/客户范围，保证越权返回标准 403。"""
     _resolve_chat_scope(db, request, user)
 
 
+# 会话标题最大字符数
 _TITLE_MAX_CHARS = 40
 
 
+# 用首条用户消息生成会话标题
 def _make_title(message: str | None, limit: int = _TITLE_MAX_CHARS) -> str:
     """把首条用户消息压缩为会话标题：折叠空白并截断。"""
     text = " ".join(str(message or "").split())
     return text[: max(1, int(limit))]
 
 
+# 回填空白的会话标题
 def _backfill_title(db: Any, conversation_id: int | None, message: str | None) -> None:
     """会话标题为空时，用首条用户消息回填；失败不影响对话。"""
     title = _make_title(message)
@@ -166,6 +211,7 @@ def _backfill_title(db: Any, conversation_id: int | None, message: str | None) -
         return
     try:
         conversation = db.get(Conversation, conversation_id)
+        # 已有标题时不覆盖
         if conversation is None or (conversation.title or "").strip():
             return
         conversation.title = title
@@ -178,6 +224,7 @@ def _backfill_title(db: Any, conversation_id: int | None, message: str | None) -
             pass
 
 
+# 确保会话存在（不存在则自动创建）
 def _ensure_conversation(
     db: Any,
     user: Any,
@@ -239,6 +286,7 @@ def _ensure_conversation(
         return session_id, conversation_id, customer_id
 
 
+# 把对话角色映射为消息发送者类型
 def _sender_type(role: str) -> str:
     return {
         "user": "user",
@@ -248,6 +296,7 @@ def _sender_type(role: str) -> str:
     }.get(role, role)
 
 
+# 校验会话访问权限
 def assert_conversation_access(user: Any, conversation: ConversationOut) -> None:
     """非 staff 用户只能访问自己的会话。"""
     if user is None:
@@ -258,6 +307,7 @@ def assert_conversation_access(user: Any, conversation: ConversationOut) -> None
         raise ForbiddenError("只能访问自己的会话")
 
 
+# 延迟加载 SupervisorAgent
 def _load_supervisor() -> Any:
     """延迟导入 SupervisorAgent，避免并行开发期导入失败。"""
     try:
@@ -269,6 +319,7 @@ def _load_supervisor() -> Any:
         return None
 
 
+# 延迟加载事件管理器
 def _load_event_manager() -> Any:
     try:
         from app.harness.event_manager import event_manager
@@ -287,6 +338,7 @@ def _load_event_manager() -> Any:
 # ---------------------------------------------------------------------------
 # 会话
 # ---------------------------------------------------------------------------
+# 解析请求中的会话标识
 def resolve_session(request: ChatRequest) -> tuple[str, int | None]:
     """解析会话标识：优先 ``conversation_id``（session_id = ``conv:{id}``）。"""
     if request.conversation_id is not None:
@@ -296,6 +348,7 @@ def resolve_session(request: ChatRequest) -> tuple[str, int | None]:
     return f"session-{uuid.uuid4().hex[:12]}", None
 
 
+# 创建会话
 def create_conversation(db: Any, payload: ConversationCreate, user: Any = None) -> ConversationOut:
     """创建会话：优先写数据库，失败时返回内存会话。
 
@@ -335,6 +388,7 @@ def create_conversation(db: Any, payload: ConversationCreate, user: Any = None) 
         "ended_at": None,
     }
 
+    # 优先写入数据库，写库失败则降级到进程内存储
     if database_ready():
         try:
             existing = db.execute(
@@ -372,6 +426,7 @@ def create_conversation(db: Any, payload: ConversationCreate, user: Any = None) 
     return ConversationOut.model_validate(item)
 
 
+# 分页查询会话列表
 def list_conversations(
     db: Any,
     page: int = 1,
@@ -382,6 +437,7 @@ def list_conversations(
     user_id: int | None = None,
 ) -> tuple[list[ConversationOut], int]:
     """分页查询会话列表（数据库不可用时读取内存会话）。"""
+    # 数据库可用时优先查询数据库
     if database_ready():
         try:
             conditions = []
@@ -407,6 +463,7 @@ def list_conversations(
         except Exception as exc:  # pragma: no cover - 依赖环境
             logger.warning("查询会话列表失败，使用内存数据: %s", exc)
 
+    # 降级：在内存会话中执行同样的筛选与分页
     with _memory_lock:
         items = list(_memory_conversations.values())
     if status:
@@ -422,6 +479,7 @@ def list_conversations(
     return page_items, total
 
 
+# 按主键获取会话
 def get_conversation(db: Any, conversation_id: int) -> ConversationOut:
     """按主键获取会话，不存在时抛 ``NotFoundError``。"""
     if database_ready():
@@ -439,6 +497,7 @@ def get_conversation(db: Any, conversation_id: int) -> ConversationOut:
     return ConversationOut.model_validate(item)
 
 
+# 查询会话消息
 def list_messages(db: Any, conversation_id: int, limit: int = 200) -> list[MessageOut]:
     """查询会话消息（按时间正序）。"""
     if database_ready():
@@ -460,6 +519,7 @@ def list_messages(db: Any, conversation_id: int, limit: int = 200) -> list[Messa
     return [MessageOut.model_validate(item) for item in items[: max(limit, 1)]]
 
 
+# 关闭会话
 def close_conversation(db: Any, conversation_id: int) -> dict[str, Any]:
     """关闭会话。"""
     if database_ready():
@@ -498,6 +558,7 @@ def close_conversation(db: Any, conversation_id: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 消息落库（失败忽略）
 # ---------------------------------------------------------------------------
+# 持久化单条消息（落库失败时忽略）
 def persist_message(
     conversation_id: int | None,
     role: str,
@@ -521,6 +582,7 @@ def persist_message(
                 conversation = session.get(Conversation, conversation_id)
                 if conversation is None:
                     return
+                # 取当前会话最大消息序号，新消息序号递增
                 max_no = session.execute(
                     select(func.max(Message.message_no)).where(
                         Message.conversation_id == conversation_id
@@ -543,6 +605,7 @@ def persist_message(
             logger.warning("消息落库失败（已忽略）: %s", exc)
             return
 
+    # 降级：写入进程内消息列表
     with _memory_lock:
         if conversation_id not in _memory_conversations:
             return
@@ -567,6 +630,7 @@ def persist_message(
 # ---------------------------------------------------------------------------
 # 对话补全 / 流式对话
 # ---------------------------------------------------------------------------
+# 生成 Agent 不可用时的降级回复
 def _fallback_result(session_id: str, elapsed_ms: float, error: str) -> dict[str, Any]:
     return {
         "answer": "抱歉，智能客服核心（SupervisorAgent）暂不可用，请稍后再试。",
@@ -581,6 +645,7 @@ def _fallback_result(session_id: str, elapsed_ms: float, error: str) -> dict[str
     }
 
 
+# 执行一次完整的非流式对话
 async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str, Any]:
     """执行一次完整对话（非流式），并尽力把消息落库。"""
     session_id, conversation_id, customer_id, role = _resolve_chat_scope(
@@ -590,6 +655,7 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
 
     from app.services.idempotency import idempotency_store
 
+    # 幂等检查：同一幂等键已有结果时直接重放，仍在处理中则返回冲突
     idem_key = str(request.idempotency_key or "").strip()
     idem_user = getattr(user, "id", None) or "anon"
     if idem_key:
@@ -603,6 +669,7 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
         db, user, session_id, conversation_id, customer_id, request.message
     )
 
+    # 先持久化用户消息
     persist_message(
         conversation_id,
         "user",
@@ -633,6 +700,7 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
     try:
         from app.harness.runtime.agent_runner import agent_runner
 
+        # 调用统一的 AgentRunner 执行对话，并记录运行结果
         result = await agent_runner.run(
             request.message,
             session_id=session_id,
@@ -661,6 +729,7 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
         result["conversation_id"] = conversation_id
     result.setdefault("elapsed_ms", round((time.perf_counter() - started) * 1000, 2))
 
+    # 持久化助手回复
     persist_message(
         conversation_id,
         "assistant",
@@ -673,6 +742,7 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
         tool_calls=result.get("tool_calls") or [],
     )
 
+    # 向事件总线广播消息已创建事件（失败忽略）
     event_manager = _load_event_manager()
     if event_manager is not None:
         try:
@@ -694,6 +764,7 @@ async def complete(db: Any, request: ChatRequest, user: Any = None) -> dict[str,
     return result
 
 
+# 规范化流式事件为统一的 SSE 事件字典
 def _normalize_stream_event(raw: Any) -> dict[str, Any]:
     """把 Supervisor 产出的任意事件规范化为 SSE 事件字典。"""
     if not isinstance(raw, dict):
@@ -707,6 +778,7 @@ def _normalize_stream_event(raw: Any) -> dict[str, Any]:
     return event
 
 
+# 流式产出对话事件（SSE 事件源）
 async def stream_events(
     request: ChatRequest, user: Any = None, db: Any = None
 ) -> AsyncIterator[dict[str, Any]]:
@@ -717,6 +789,7 @@ async def stream_events(
 
     from app.services.idempotency import idempotency_store
 
+    # 幂等检查：处理中/已完成时直接产出提示事件与 done 事件
     idem_key = str(request.idempotency_key or "").strip()
     idem_user = getattr(user, "id", None) or "anon"
     if idem_key:
@@ -755,6 +828,7 @@ async def stream_events(
         db, user, session_id, conversation_id, customer_id, request.message
     )
 
+    # 先持久化用户消息（来源标记为 stream）
     persist_message(
         conversation_id,
         "user",
@@ -763,6 +837,7 @@ async def stream_events(
         sender_id=getattr(user, "id", None),
     )
 
+    # 流式过程状态：拼接分片答案、记录 done/error 事件
     answer_parts: list[str] = []
     done_answer: str | None = None
     done_payload: dict[str, Any] | None = None
@@ -792,6 +867,7 @@ async def stream_events(
     try:
         from app.harness.runtime.agent_runner import agent_runner
 
+        # 消费 AgentRunner 的异步事件流，规范化后逐条透传给调用方
         async for raw in agent_runner.stream(
             request.message,
             session_id=session_id,
@@ -806,11 +882,13 @@ async def stream_events(
             event = _normalize_stream_event(raw)
             event_type = event.get("type")
             data = event.get("data") or {}
+            # 根据事件类型累计答案/记录结束状态/标记失败
             if event_type == "message":
                 answer_parts.append(str(data.get("content") or ""))
             elif event_type == "done":
                 done_seen = True
                 done_answer = str(data.get("answer") or "")
+                # 在 done 事件中补充会话标识，便于前端关联
                 if conversation_id is not None:
                     data = {
                         **data,
@@ -823,6 +901,7 @@ async def stream_events(
                 failed = True
             yield event
     except asyncio.CancelledError:
+        # 客户端取消/连接中断：结束运行记录并释放幂等锁
         run_service.finish_run(task_no, error="请求已取消")
         if idem_key:
             idempotency_store.release(idem_key, idem_user)
@@ -839,6 +918,7 @@ async def stream_events(
             "timestamp": _iso_now(),
         }
     else:
+        # 正常结束：根据是否收到 done/error 事件收尾运行记录与幂等状态
         final_payload = done_payload
         if final_payload is not None:
             run_service.finish_run(
@@ -858,6 +938,7 @@ async def stream_events(
             else:
                 idempotency_store.finish(idem_key, idem_user, final_payload or {})
 
+    # 上游未发送 done 且未失败时，由本服务补发 done 事件
     if not done_seen and not failed:
         yield {
             "type": "done",
@@ -869,6 +950,7 @@ async def stream_events(
             "timestamp": _iso_now(),
         }
 
+    # 持久化助手最终回复
     final_answer = done_answer or "".join(answer_parts)
     if final_answer:
         persist_message(

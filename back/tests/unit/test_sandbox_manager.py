@@ -1,4 +1,30 @@
-"""SandboxManager 门面单元测试（注入假 provider / runner）。"""
+"""SandboxManager 门面单元测试（注入假 provider / runner）。
+
+核心流程：
+1. 注入假依赖（_manager / FakeProvider / FakeRunner）
+构造可观测门面
+使用 FakeProvider 与 FakeRunner 创建 SandboxManager，记录可用性检查、镜像查询、运行调用与清理次数。
+
+2. 输入与开关校验（test_disabled_returns_error_without_running / test_empty_code_is_invalid / test_oversized_code_is_invalid / test_invalid_timeout_is_rejected）
+验证前置拦截
+分别覆盖禁用、空白代码、超长代码与非法超时，断言返回对应错误码且不调用 runner。
+
+3. 环境可用性与镜像（test_docker_unavailable / test_image_missing / test_success_passes_through_and_clamps_timeout）
+验证运行前检查与超时钳制
+模拟 Docker 不可用与镜像缺失返回错误，成功场景断言结果透传且超时被钳制为最大 30 秒。
+
+4. 异常与并发忙（test_sandbox_error_is_mapped / test_unexpected_exception_becomes_internal_error / test_busy_when_semaphore_unavailable）
+验证异常兜底与信号量
+断言 SandboxError 保留错误码、未知异常转为 SANDBOX_INTERNAL，信号量不可用时返回 SANDBOX_BUSY。
+
+5. 统计与工作区执行（test_stats_track_success_failure_and_timeout / test_workspace_exec_forwards_path_and_image / test_workspace_disabled_returns_error / test_workspace_image_missing）
+验证统计计数与工作区参数
+覆盖成功/失败/超时统计，断言工作区路径与镜像透传、工作区禁用返回 WORKSPACE_DISABLED 及工作区镜像缺失返回 IMAGE_MISSING。
+
+6. 状态与孤儿清理（test_status_reports_workspace_config / test_status_reports_docker_image_and_running / test_cleanup_orphans_returns_provider_count / test_cleanup_orphans_swallows_provider_error）
+验证状态输出与清理容错
+断言 status 包含工作区配置、Docker/镜像/运行数与统计字段，清理返回 provider 计数且异常时吞掉错误返回 0。
+"""
 
 from __future__ import annotations
 

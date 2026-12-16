@@ -1,4 +1,25 @@
-"""Agent / 任务 / 事件 / 监控 / 记忆 / 审批接口测试。"""
+"""Agent / 任务 / 事件 / 监控 / 记忆 / 审批接口测试。
+
+核心流程：
+1. Agent 注册表 CRUD（test_agent_registry_crud）
+验证 Agent 配置管理
+GET /api/v1/agents 断言 total≥7，用唯一名称 POST 创建 Agent 断言 200 与名称，PUT 更新 description/is_enabled、GET status 与 DELETE 删除，断言各响应字段正确。
+
+2. 任务与事件流（test_task_and_event_flow）
+验证任务生命周期
+POST /api/v1/tasks 创建 auto_run=False 的任务断言 task_no 与 pending，查询列表、详情与任务事件，再查全局 /events，最后 POST cancel 断言 status=cancelled。
+
+3. 监控与 Harness 接口（test_monitor_endpoints）
+验证监控总览
+携带认证头 GET /monitor/overview、/monitor/tasks、/monitor/events 与 /harness/overview，断言各 200 且分别包含 tasks、stats、items 字段。
+
+4. 记忆闭环（test_memory_flow）
+验证记忆写入检索删除
+用唯一 owner_id POST /memory/remember 断言返回 embedding_id，POST /memory/recall 断言返回列表，GET /memory/{owner_id} 获取条目后 DELETE 删除断言 200。
+
+5. 审批流（test_approval_flow）
+验证审批列表与批准
+通过 approval_manager.request 创建高风险审批，GET /permissions/approvals 断言 total≥1，POST approve 断言 200 且 status=approved。"""
 
 from __future__ import annotations
 

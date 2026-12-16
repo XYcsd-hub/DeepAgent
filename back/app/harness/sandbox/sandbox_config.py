@@ -5,6 +5,29 @@
 * 所有边界值在进入执行器前完成校验，执行器只处理合法值；
 * 非法配置回退默认值并记录告警，避免一个错误的环境变量拖垮服务；
 * ``SandboxConfig`` 不可变，可在多线程间安全共享。
+
+核心功能：
+1. from_settings：从全局 settings 读取 sandbox_* 字段，非法值回退默认并告警。
+2. resolve_timeout：校验并钳制调用方指定的超时时间。
+3. workspace_root / workspace_ttl_seconds：解析工作区根目录与 TTL 秒数。
+4. to_dict：输出脱敏后的只读配置，供管理接口返回。
+
+核心流程：
+1. 默认配置定义（SandboxConfig / DEFAULT_IMAGE）
+声明沙箱参数默认值
+冻结数据类定义镜像、超时、内存、CPU、PID、代码/输出大小、并发、网络与工作区相关配额字段。
+
+2. 从全局配置加载（SandboxConfig.from_settings）
+校验并收敛配置
+读取 settings 的 sandbox_* 字段，数值项经 _positive_int / _positive_float 校验，非法值回退默认并告警，空镜像回退默认镜像。
+
+3. 超时解析（resolve_timeout）
+校验调用方超时
+未指定时返回默认超时与上限的较小值，非正整数抛出 SandboxConfigError，超出上限时钳制到 max_timeout_seconds。
+
+4. 工作区路径与序列化（workspace_root / workspace_ttl_seconds / to_dict）
+解析工作区与输出配置
+workspace_root 把相对目录基于 BACKEND_DIR 解析为绝对路径，workspace_ttl_seconds 按天数换算秒数，to_dict 输出脱敏配置。
 """
 
 from __future__ import annotations
@@ -16,13 +39,16 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# 默认容器镜像
 DEFAULT_IMAGE = "python:3.12.16-bookworm"
 
 
+# 沙箱配置或调用参数不合法
 class SandboxConfigError(ValueError):
     """沙箱配置或调用参数不合法。"""
 
 
+# 沙箱运行配置（不可变，可跨线程安全共享）
 @dataclass(frozen=True)
 class SandboxConfig:
     """沙箱运行配置（不可变）。"""
@@ -47,6 +73,7 @@ class SandboxConfig:
     workspace_max_file_bytes: int = 20971520
     workspace_max_files: int = 1000
 
+    # 从全局配置对象读取 sandbox_* 字段（缺省时使用默认值）
     @classmethod
     def from_settings(cls, settings_obj: Any = None) -> "SandboxConfig":
         """从全局配置对象读取 ``sandbox_*`` 字段（缺省时使用默认值）。"""
@@ -54,6 +81,7 @@ class SandboxConfig:
             from app.core.config import settings as settings_obj
 
         defaults = cls()
+        # 读取镜像名；为空时回退默认镜像并告警
         image = str(
             getattr(settings_obj, "sandbox_image", defaults.image) or ""
         ).strip()
@@ -61,6 +89,7 @@ class SandboxConfig:
             logger.warning("SANDBOX_IMAGE 为空，回退默认镜像 %s", defaults.image)
             image = defaults.image
 
+        # 数值型配置统一经 _positive_int / _positive_float 校验，非法时回退默认
         return cls(
             enabled=bool(
                 getattr(settings_obj, "sandbox_enabled", defaults.enabled)
@@ -150,16 +179,19 @@ class SandboxConfig:
             ),
         )
 
+    # 解析调用方指定的超时；未指定用默认值，超过上限时钳制
     def resolve_timeout(self, requested: int | None) -> int:
         """解析调用方指定的超时；未指定时用默认值，超出上限时钳制。"""
         if requested is None:
             return min(self.timeout_seconds, self.max_timeout_seconds)
+        # 拒绝 bool 与非整数，并要求必须为正数
         if isinstance(requested, bool) or not isinstance(requested, int):
             raise SandboxConfigError("timeout_seconds 必须是正整数")
         if requested <= 0:
             raise SandboxConfigError("timeout_seconds 必须是正整数")
         return min(requested, self.max_timeout_seconds)
 
+    # 工作区根目录（相对路径基于后端目录解析）
     @property
     def workspace_root(self) -> Path:
         """工作区根目录（相对路径基于后端目录解析）。"""
@@ -170,10 +202,12 @@ class SandboxConfig:
             path = BACKEND_DIR / path
         return path
 
+    # 工作区 TTL 秒数（由天数换算）
     @property
     def workspace_ttl_seconds(self) -> int:
         return int(self.workspace_ttl_days) * 24 * 3600
 
+    # 脱敏后的只读配置（供管理接口返回）
     def to_dict(self) -> dict[str, Any]:
         """脱敏后的只读配置（供管理接口返回）。"""
         return {
@@ -200,6 +234,7 @@ class SandboxConfig:
         }
 
 
+# 转换为正整数；非法值回退默认并告警
 def _positive_int(value: Any, default: int, name: str) -> int:
     """转换为正整数；非法值回退默认并告警。"""
     try:
@@ -214,6 +249,7 @@ def _positive_int(value: Any, default: int, name: str) -> int:
     return number
 
 
+# 转换为正浮点数；非法值回退默认并告警
 def _positive_float(value: Any, default: float, name: str) -> float:
     """转换为正浮点数；非法值回退默认并告警。"""
     try:

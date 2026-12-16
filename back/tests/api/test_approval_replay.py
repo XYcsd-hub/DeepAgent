@@ -1,4 +1,17 @@
-"""审批通过后重放高风险工具测试。"""
+"""审批通过后重放高风险工具测试。
+
+核心流程：
+1. 触发高风险工具审批（test_approved_write_tool_is_replayed）
+创建待审批记录
+以 agent 角色调用 tool_manager.execute("create_ticket", ...)，断言 success 为 False 并取得 data.approval_no。
+
+2. 通过审批接口批准（test_approved_write_tool_is_replayed）
+验证审批响应
+携带认证头 POST /api/v1/permissions/approvals/{approval_no}/approve，提交 comment=同意，断言 200、approval.status 与 status 均为 approved 且 execution 非空。
+
+3. 校验重放结果与重复审批（test_approved_write_tool_is_replayed）
+验证记录与幂等拒绝
+查询 approval_manager.get(approval_no) 断言 execution_result 非空且 role=agent，再次调用 approve 断言返回 400 防止重复重放。"""
 
 from __future__ import annotations
 

@@ -1,21 +1,44 @@
-"""RBAC 角色与权限目录（种子数据与默认策略的唯一来源）。
-
+"""
+RBAC 角色与权限定义模块，主要作用是：统一定义系统有哪些角色、有哪些权限，以及每个角色默认拥有哪些权限。
 数据库中的 roles / permissions / role_permissions 以本文件为初始数据；
 运行期可由管理员通过权限接口调整，但种子脚本只补齐缺失项，不覆盖已有配置。
+
+核心流程：
+1. 数据结构定义（RoleDefinition / PermissionDefinition）
+描述角色与权限元数据
+使用冻结 dataclass 分别定义角色编码/名称/描述和权限编码/名称/资源/动作/描述。
+
+2. 角色清单声明（ROLE_DEFINITIONS）
+定义系统角色
+声明 admin、supervisor、agent、ticket_handler、customer 五类角色及其职责描述。
+
+3. 权限清单声明（PERMISSION_DEFINITIONS）
+定义权限点
+按系统、客户、订单与支付、物流、退款、投诉与工单、知识库、Agent/对话/记忆、沙箱等资源声明权限编码及说明。
+
+4. 默认授权映射（_ALL_CODES / DEFAULT_ROLE_PERMISSIONS）
+定义各角色默认权限
+提取全部权限编码，为 admin 分配全部权限、supervisor 扣除系统写权限、其余角色按业务范围列出默认权限。
+
+5. 角色与权限编码索引（ROLE_CODES / PERMISSION_CODES）
+导出种子数据索引
+汇总角色编码元组和权限编码元组，供种子脚本与权限接口补齐数据库初始数据。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-
+# 角色定义
+# @dataclass ：简化类的定义，自动生成初始化方法等常用方法，减少重复代码。
+# frozen=True ：表示冻结对象，创建对象后不能修改它的属性。
 @dataclass(frozen=True)
 class RoleDefinition:
     code: str
     name: str
     description: str
 
-
+# 权限定义
 @dataclass(frozen=True)
 class PermissionDefinition:
     code: str
@@ -24,7 +47,9 @@ class PermissionDefinition:
     action: str
     description: str = ""
 
-
+# 角色定义
+# 变量类型注解 + 元组 + 数据类对象创建
+# : tuple[RoleDefinition, ...]	类型注解，说明变量应该是一个由多个 RoleDefinition 对象组成的元组
 ROLE_DEFINITIONS: tuple[RoleDefinition, ...] = (
     RoleDefinition("admin", "系统管理员", "系统全部权限，管理用户、角色、权限与系统配置"),
     RoleDefinition("supervisor", "客服主管", "管理客服业务、工单分配与监控"),
@@ -33,6 +58,9 @@ ROLE_DEFINITIONS: tuple[RoleDefinition, ...] = (
     RoleDefinition("customer", "客户", "使用智能客服并查询自身业务数据"),
 )
 
+# 权限定义
+# 变量类型注解 + 元组 + 数据类对象创建
+# : tuple[PermissionDefinition, ...]	类型注解，说明变量应该是一个由多个 PermissionDefinition 对象组成的元组
 PERMISSION_DEFINITIONS: tuple[PermissionDefinition, ...] = (
     # 系统与身份
     PermissionDefinition("system:user:read", "查看用户", "user", "read", "查看系统用户"),

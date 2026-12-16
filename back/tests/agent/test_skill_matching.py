@@ -1,4 +1,17 @@
-"""技能匹配与消费测试。"""
+"""技能匹配与消费测试。
+
+核心流程：
+1. 技能匹配注册表（test_skill_registry_matches_order_investigation）
+验证关键词匹配技能
+调用 skill_manager.match("帮我查订单 ORD20261201001")，断言返回非空匹配，包含 order_investigation，且首项 score 大于 0。
+
+2. 技能匹配接口（test_skill_match_api）
+验证 /skills/match
+携带认证头 GET /api/v1/skills/match?q=退款怎么处理，断言 200 且 items 非空、首项名称为 refund_processing。
+
+3. 规划器注入技能（test_planner_injects_matched_skill）
+验证上下文技能写入
+构造含 intent=order_inquiry 的 context，通过 asyncio.run 调用 planner.plan(..., use_llm=False)，断言 context 写入 skill 且名称为 order_investigation。"""
 
 from __future__ import annotations
 

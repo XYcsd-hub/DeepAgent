@@ -1,6 +1,27 @@
 """工具：创建工单（写操作，高风险，需权限 ticket:write）。
 
 数据库路径使用 tickets 规范字段；SLA 时限只作为响应提示计算，不落库。
+
+核心流程：
+1. 参数归一化与权限校验（@tool / ToolManager）
+校验入参并生成工单号
+由工具 Schema 校验 title、description 必填，ToolManager 校验 ticket:create 权限；归一化 priority、source，依据 _SLA_HOURS 计算响应时限并生成 ticket_no。
+
+2. 数据库访问与归属校验（session_scope / Order / Customer）
+校验订单与客户
+按 order_no 解析关联订单并校验订单归属客户，必要时由订单反查 customer_id，再确认客户存在。
+
+3. 创建工单（TicketService.create_ticket）
+写入工单
+调用 TicketService(session).create_ticket 传入 TicketCreate 创建工单，异常时返回失败信息。
+
+4. 演示数据回退（demo_data.TICKETS）
+降级写入内存数据
+数据库不可用或失败时在演示工单列表追加 open 状态记录，并附带 SLA 提示。
+
+5. 标准结果返回（create_ticket）
+输出工单信息
+返回 created、工单数据、order_no、sla_hours、sla_text 与 source 等字段。
 """
 
 from __future__ import annotations
@@ -21,10 +42,13 @@ from app.tools import demo_data
 
 logger = logging.getLogger(__name__)
 
+# 不同优先级对应的建议响应时限（小时）
 _SLA_HOURS = {"urgent": 1, "high": 4, "normal": 24, "low": 48}
+# 允许的工单来源
 _VALID_SOURCES = {"manual", "complaint", "chat"}
 
 
+# 创建工单工具
 @tool(
     name="create_ticket",
     description=(
@@ -65,15 +89,29 @@ def create_ticket(
     priority: str = "normal",
     source: str = "chat",
 ) -> dict[str, Any]:
-    """创建工单，返回工单详情与建议响应时限。"""
+    """创建工单，返回工单详情与建议响应时限。
+
+    参数：
+        title：工单标题（必填）。
+        description：问题详细描述（必填）。
+        customer_id：客户ID（可选，可由订单反查）。
+        order_no：关联订单号（可选）。
+        ticket_type：工单类型，默认 other。
+        priority：优先级，默认 normal。
+        source：来源，默认 chat。
+    返回工单号、状态、优先级与建议响应时限。
+    """
+    # 归一化优先级与来源，并生成工单号
     priority = priority if priority in _SLA_HOURS else "normal"
     sla_hours = _SLA_HOURS[priority]
     source = source if source in _VALID_SOURCES else "manual"
     ticket_no = f"TK{demo_data.now().strftime('%Y%m%d')}{uuid.uuid4().hex[:4].upper()}"
 
     try:
+        # 优先走数据库路径
         with session_scope() as session:
             order_id = None
+            # 根据订单号解析关联订单，并校验订单归属客户
             if order_no:
                 order = (
                     session.execute(
@@ -95,6 +133,7 @@ def create_ticket(
                     order_id = order.id
                     if customer_id is None:
                         customer_id = order.customer_id
+            # 没有有效客户则无法创建工单
             if customer_id is None or session.get(Customer, int(customer_id)) is None:
                 return {
                     "created": False,
@@ -133,6 +172,7 @@ def create_ticket(
     except Exception as exc:  # noqa: BLE001
         logger.warning("create_ticket 数据库操作失败，回退演示数据: %s", exc)
 
+    # 数据库不可用时回退演示数据，直接在内存列表追加记录
     demo_data.ensure_demo_allowed(ticket_no or customer_id or order_no)
     record = {
         "id": len(demo_data.TICKETS) + 1,

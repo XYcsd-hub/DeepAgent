@@ -3,6 +3,37 @@
 职责：为 ``/harness/*``、``/tools``、``/skills``、``/events``、``/monitor/*``
 接口提供数据聚合。所有对 Harness/监控单例的访问都做延迟导入 + 异常兜底，
 底层组件缺失或依赖不可用时返回降级数据而不是抛错。
+
+核心功能：
+1. Harness 只读聚合：汇总运行时、生命周期、工具、权限、记忆、技能、事件与状态快照。
+2. 工具与技能：列表查询、详情获取、执行工具以及重新加载技能。
+3. 事件服务：事件标准化、数据库查询、事件缓存读取与 SSE 事件流开关。
+4. 平台监控：异常汇总、工具执行日志、总览/任务/工具/事件/日志/指标监控。
+
+核心流程：
+1. 组件解析与容错（_resolve / _safe / _component）
+延迟加载 Harness 单例
+按 _HARNESS 中的候选模块路径与属性名依次尝试导入组件，并用 _safe 捕获读取异常，统一返回 available/data/error 结构。
+
+2. Harness 只读聚合（harness_runtime / harness_lifecycle / harness_tools / harness_permissions / harness_memory / harness_skills / harness_events / harness_state / harness_overview）
+汇总组件状态
+分别读取运行时、生命周期、工具、权限与审批、记忆、技能、事件和状态快照，harness_overview 额外统计 Agent 状态分布与各类关键计数。
+
+3. 工具与技能操作（list_tools / get_tool / execute_tool / list_skills / get_skill / reload_skills）
+查询与执行
+列表与详情操作直接调用 tool_manager / skill_manager 并做异常兜底；execute_tool 执行指定工具，失败时返回 success=False 的标准结果而不抛异常。
+
+4. 事件服务（normalize_event / list_events_from_db / recent_events / event_stats / open_event_stream / close_event_stream / build_sse_payload）
+事件标准化与查询
+把字典或 AgentEvent 行规范化为统一事件结构，按条件分页查询 agent_events，读取事件管理器缓存/统计与开关事件流，并生成 SSE 数据帧。
+
+5. 异常与日志统计（exceptions / tool_logs / _dependency_health / _db_snapshot / _run_sync / _health）
+采集监控数据
+统计近 24 小时失败任务、失败工具与异常事件并探测 PostgreSQL/Redis/Milvus 健康状态判定 severity；分页查询 tool_execution_logs，在线程池中带超时执行数据库快照与健康探测。
+
+6. 平台监控聚合（monitor_overview / monitor_tasks / monitor_tools / monitor_events / monitor_logs / monitor_metrics）
+输出监控视图
+并发汇总任务与 Agent 统计、依赖健康、调度器快照与工具指标；读取 app.log 尾部日志并支持按级别过滤；指标不可用时返回降级快照。
 """
 
 from __future__ import annotations
@@ -20,10 +51,12 @@ from sqlalchemy import func, select
 
 from app.core.config import BACKEND_DIR, settings
 
+# 缩短 PostgreSQL 连接超时，避免监控接口长时间阻塞
 os.environ.setdefault("PGCONNECT_TIMEOUT", "2")
 
 logger = logging.getLogger(__name__)
 
+# Harness 各子系统单例的候选模块路径与属性名映射
 _HARNESS = {
     "runtime": ("app.harness.runtime", "app.harness.runtime.runtime"),
     "lifecycle": ("app.harness.lifecycle", "app.harness.lifecycle.lifecycle_manager"),
@@ -43,6 +76,7 @@ _HARNESS = {
 }
 
 
+# 按候选模块路径延迟导入 Harness 单例
 def _resolve(module_paths: tuple[str, ...], attr: str) -> Any:
     """按候选模块路径延迟导入单例，全部失败时返回 ``None``。"""
     for module_path in module_paths:
@@ -57,6 +91,7 @@ def _resolve(module_paths: tuple[str, ...], attr: str) -> Any:
     return None
 
 
+# 构造统一的组件返回结构
 def _component(name: str, data: Any = None, error: str | None = None) -> dict[str, Any]:
     return {
         "component": name,
@@ -66,6 +101,7 @@ def _component(name: str, data: Any = None, error: str | None = None) -> dict[st
     }
 
 
+# 安全调用组件读取函数，异常时返回错误结构
 def _safe(component: str, func: Callable[[], Any], default: Any = None) -> dict[str, Any]:
     try:
         return _component(component, func())
@@ -77,6 +113,7 @@ def _safe(component: str, func: Callable[[], Any], default: Any = None) -> dict[
 # ---------------------------------------------------------------------------
 # Harness 只读聚合
 # ---------------------------------------------------------------------------
+# 读取运行时状态与快照
 def harness_runtime() -> dict[str, Any]:
     manager = _resolve(_HARNESS["runtime"], "agent_runtime")
 
@@ -93,6 +130,7 @@ def harness_runtime() -> dict[str, Any]:
     return _safe("runtime", _read, {})
 
 
+# 读取生命周期快照与 Agent 列表
 def harness_lifecycle() -> dict[str, Any]:
     manager = _resolve(_HARNESS["lifecycle"], "lifecycle_manager")
 
@@ -106,6 +144,7 @@ def harness_lifecycle() -> dict[str, Any]:
     return _safe("lifecycle", _read, {"snapshot": {}, "agents": [], "total": 0})
 
 
+# 读取工具列表
 def harness_tools(role: str | None = None) -> dict[str, Any]:
     manager = _resolve(_HARNESS["tools"], "tool_manager")
 
@@ -118,6 +157,7 @@ def harness_tools(role: str | None = None) -> dict[str, Any]:
     return _safe("tools", _read, {"items": [], "total": 0})
 
 
+# 读取权限快照与审批列表
 def harness_permissions() -> dict[str, Any]:
     manager = _resolve(_HARNESS["permissions"], "permission_manager")
     approvals = _resolve(_HARNESS["approvals"], "approval_manager")
@@ -134,6 +174,7 @@ def harness_permissions() -> dict[str, Any]:
     return _safe("permissions", _read, {"snapshot": {}, "approvals": []})
 
 
+# 读取记忆模块快照与统计
 def harness_memory() -> dict[str, Any]:
     manager = _resolve(_HARNESS["memory"], "memory_manager")
 
@@ -150,6 +191,7 @@ def harness_memory() -> dict[str, Any]:
                 "long_term": [],
                 "profile": {},
             }
+        # 附加统计信息（失败时忽略）
         if hasattr(manager, "stats"):
             try:
                 data.setdefault("stats", manager.stats())
@@ -160,6 +202,7 @@ def harness_memory() -> dict[str, Any]:
     return _safe("memory", _read, {"short_term": [], "summary": "", "long_term": [], "profile": {}})
 
 
+# 读取技能列表
 def harness_skills() -> dict[str, Any]:
     manager = _resolve(_HARNESS["skills"], "skill_manager")
 
@@ -172,6 +215,7 @@ def harness_skills() -> dict[str, Any]:
     return _safe("skills", _read, {"items": [], "total": 0})
 
 
+# 读取最近事件与事件统计
 def harness_events(limit: int = 50) -> dict[str, Any]:
     manager = _resolve(_HARNESS["events"], "event_manager")
 
@@ -185,6 +229,7 @@ def harness_events(limit: int = 50) -> dict[str, Any]:
     return _safe("events", _read, {"items": [], "total": 0, "stats": {}})
 
 
+# 读取状态快照与检查点列表
 def harness_state() -> dict[str, Any]:
     manager = _resolve(_HARNESS["state"], "state_manager")
 
@@ -200,6 +245,7 @@ def harness_state() -> dict[str, Any]:
     return _safe("state", _read, {"snapshot": {}, "checkpoints": []})
 
 
+# Harness 总览：聚合各组件数据与关键计数
 def harness_overview() -> dict[str, Any]:
     """Harness 总览：汇总各组件可用性与关键计数。"""
     runtime = harness_runtime()
@@ -211,6 +257,7 @@ def harness_overview() -> dict[str, Any]:
     events = harness_events(limit=20)
     state = harness_state()
 
+    # 统计各生命周期状态的 Agent 数量
     lifecycle_data = lifecycle.get("data") or {}
     lifecycle_agents = lifecycle_data.get("agents") or []
     states: dict[str, int] = {}
@@ -267,6 +314,7 @@ def harness_overview() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 工具与技能
 # ---------------------------------------------------------------------------
+# 获取工具列表
 def list_tools(role: str | None = None) -> list[dict[str, Any]]:
     manager = _resolve(_HARNESS["tools"], "tool_manager")
     if manager is None or not hasattr(manager, "list_tools"):
@@ -278,6 +326,7 @@ def list_tools(role: str | None = None) -> list[dict[str, Any]]:
         return []
 
 
+# 按名称获取单个工具定义
 def get_tool(name: str) -> dict[str, Any] | None:
     manager = _resolve(_HARNESS["tools"], "tool_manager")
     if manager is None or not hasattr(manager, "get"):
@@ -292,12 +341,14 @@ def get_tool(name: str) -> dict[str, Any] | None:
         return None
 
 
+# 执行指定工具
 def execute_tool(
     name: str, arguments: dict[str, Any] | None, *, role: str = "admin", actor: str | None = None
 ) -> dict[str, Any]:
     """执行工具：失败时返回 ``success=False`` 的标准结果而不是抛异常。"""
     manager = _resolve(_HARNESS["tools"], "tool_manager")
     started = datetime.now(timezone.utc)
+    # 工具管理器未就绪时返回标准失败结果
     if manager is None or not hasattr(manager, "execute"):
         return {
             "tool": name,
@@ -308,6 +359,7 @@ def execute_tool(
         }
     try:
         result = manager.execute(name, arguments or {}, role=role, actor=actor)
+        # 非字典结果统一包装为失败
         if not isinstance(result, dict):
             return {
                 "tool": name,
@@ -332,6 +384,7 @@ def execute_tool(
         }
 
 
+# 获取技能列表
 def list_skills() -> list[dict[str, Any]]:
     manager = _resolve(_HARNESS["skills"], "skill_manager")
     if manager is None or not hasattr(manager, "list_skills"):
@@ -343,11 +396,13 @@ def list_skills() -> list[dict[str, Any]]:
         return []
 
 
+# 按名称获取技能详情
 def get_skill(name: str) -> dict[str, Any] | None:
     manager = _resolve(_HARNESS["skills"], "skill_manager")
     if manager is None:
         return None
     try:
+        # 兼容 get_skill 与 get 两种接口
         if hasattr(manager, "get_skill"):
             return manager.get_skill(name)
         spec = manager.get(name) if hasattr(manager, "get") else None
@@ -357,6 +412,7 @@ def get_skill(name: str) -> dict[str, Any] | None:
         return None
 
 
+# 重新加载技能列表
 def reload_skills() -> list[dict[str, Any]]:
     manager = _resolve(_HARNESS["skills"], "skill_manager")
     if manager is None or not hasattr(manager, "reload"):
@@ -371,18 +427,22 @@ def reload_skills() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 事件
 # ---------------------------------------------------------------------------
+# 获取事件管理器单例
 def event_manager_singleton() -> Any:
     return _resolve(_HARNESS["events"], "event_manager")
 
 
+# 把字典或 ORM 事件行标准化为统一事件字典
 def normalize_event(row: Any) -> dict[str, Any]:
     """把 EventDict 或 ORM AgentEvent 行转换成统一事件字典。"""
+    # 已经是字典时补齐标准字段
     if isinstance(row, dict):
         payload = dict(row)
         payload.setdefault("type", payload.get("event_type") or "system.event")
         payload.setdefault("payload", {})
         payload.setdefault("timestamp", payload.get("created_at") or "")
         return payload
+    # ORM 事件行转换为统一结构
     event_data = getattr(row, "event_data", None) or {}
     return {
         "id": getattr(row, "id", None),
@@ -395,6 +455,7 @@ def normalize_event(row: Any) -> dict[str, Any]:
     }
 
 
+# 从 agent_events 表分页查询事件
 def list_events_from_db(
     db: Any,
     *,
@@ -413,6 +474,7 @@ def list_events_from_db(
             conditions.append(AgentEvent.event_type == event_type)
         if correlation_id:
             conditions.append(AgentEvent.run_id == correlation_id)
+        # session_id 存放在 event_data JSONB 字段中
         if session_id:
             conditions.append(
                 AgentEvent.event_data["session_id"].as_string() == session_id
@@ -435,11 +497,13 @@ def list_events_from_db(
         return [], 0
 
 
+# 读取事件管理器中的最近事件缓存
 def recent_events(limit: int = 50, correlation_id: str | None = None) -> list[dict[str, Any]]:
     manager = event_manager_singleton()
     if manager is None:
         return []
     try:
+        # 优先使用 history，其次使用 recent
         if hasattr(manager, "history"):
             return list(manager.history(limit=limit, correlation_id=correlation_id) or [])
         if hasattr(manager, "recent"):
@@ -449,6 +513,7 @@ def recent_events(limit: int = 50, correlation_id: str | None = None) -> list[di
     return []
 
 
+# 获取事件统计
 def event_stats() -> dict[str, Any]:
     manager = event_manager_singleton()
     if manager is not None and hasattr(manager, "stats"):
@@ -459,6 +524,7 @@ def event_stats() -> dict[str, Any]:
     return {"total": 0, "by_type": {}}
 
 
+# 打开事件推送流
 def open_event_stream(correlation_id: str | None = None) -> Any:
     manager = event_manager_singleton()
     if manager is None or not hasattr(manager, "open_stream"):
@@ -470,6 +536,7 @@ def open_event_stream(correlation_id: str | None = None) -> Any:
         return None
 
 
+# 关闭事件推送流
 def close_event_stream(queue: Any) -> None:
     manager = event_manager_singleton()
     if manager is None or not hasattr(manager, "close_stream"):
@@ -483,10 +550,12 @@ def close_event_stream(queue: Any) -> None:
 # ---------------------------------------------------------------------------
 # 监控
 # ---------------------------------------------------------------------------
+# 同步探测 PostgreSQL / Redis / Milvus 依赖健康状态
 def _dependency_health() -> list[dict[str, Any]]:
     """同步探测核心依赖健康状态。"""
     probes: list[tuple[str, Callable[[], Any]]] = []
 
+    # 各依赖的探测函数（延迟导入）
     def _postgres() -> Any:
         from app.database.postgres.connection import check_database
 
@@ -511,6 +580,7 @@ def _dependency_health() -> list[dict[str, Any]]:
     for name, func in probes:
         try:
             value = func()
+            # 兼容 (healthy, detail) 元组与布尔值两种返回格式
             if isinstance(value, tuple):
                 healthy = bool(value[0])
                 detail = str(value[1]) if len(value) > 1 else ""
@@ -525,6 +595,7 @@ def _dependency_health() -> list[dict[str, Any]]:
     return results
 
 
+# 汇总近 24 小时的异常监控信息
 def exceptions() -> dict[str, Any]:
     """异常监控汇总：失败任务、失败工具、异常事件与依赖健康。"""
     since = datetime.now(timezone.utc) - timedelta(hours=24)
@@ -540,6 +611,7 @@ def exceptions() -> dict[str, Any]:
         )
 
         with session_scope() as session:
+            # 查询最近 20 条失败任务记录及总数
             run_rows = (
                 session.execute(
                     select(AgentRun)
@@ -568,6 +640,7 @@ def exceptions() -> dict[str, Any]:
                         "run_id": row.run_id,
                     }
                 )
+            # 查询最近 20 条失败工具执行记录及总数
             tool_rows = (
                 session.execute(
                     select(ToolExecutionLog)
@@ -602,6 +675,7 @@ def exceptions() -> dict[str, Any]:
                         "run_id": row.run_id,
                     }
                 )
+            # 查询任务失败或系统事件
             event_rows = (
                 session.execute(
                     select(AgentEvent)
@@ -632,6 +706,7 @@ def exceptions() -> dict[str, Any]:
 
     dependencies = _dependency_health()
     unhealthy = [item for item in dependencies if not item["healthy"]]
+    # 根据依赖健康与失败数量判定严重等级
     if unhealthy or failed_runs > 5 or failed_tools > 20:
         severity = "critical"
     elif failed_runs or failed_tools or items:
@@ -652,6 +727,7 @@ def exceptions() -> dict[str, Any]:
         "dependencies": dependencies,
         "items": items[:50],
     }
+    # 把本次异常汇总作为系统事件发布出去（失败不影响返回）
     try:
         manager = event_manager_singleton()
         if manager is not None:
@@ -670,6 +746,7 @@ def exceptions() -> dict[str, Any]:
     return result
 
 
+# 分页查询工具执行日志
 def tool_logs(
     run_id: str | None = None,
     tool_name: str | None = None,
@@ -678,6 +755,7 @@ def tool_logs(
     page_size: int = 20,
 ) -> dict[str, Any]:
     """分页查询工具执行日志（tool_execution_logs）。"""
+    # 规范化分页参数，单页最多 200 条
     page = max(1, int(page or 1))
     page_size = max(1, min(int(page_size or 20), 200))
     try:
@@ -736,12 +814,14 @@ def tool_logs(
     }
 
 
+# 读取任务与 Agent 配置统计快照
 def _db_snapshot() -> dict[str, Any]:
     """一次性读取 agent_runs / Agent 配置统计（供线程池调用）。"""
     from app.database.postgres.connection import session_scope
     from app.database.postgres.models import AgentRun
     from app.services import agent_service
 
+    # 聚合任务状态分布与最近 5 条任务
     with session_scope() as session:
         task_rows = session.execute(
             select(AgentRun.status, func.count()).group_by(AgentRun.status)
@@ -768,6 +848,7 @@ def _db_snapshot() -> dict[str, Any]:
                     "created_at": str(item.created_at or ""),
                 }
             )
+    # 统计 Agent 配置总数与启用数量
     agent_items, agent_total = agent_service.list_agents(
         None, page=1, page_size=1000
     )
@@ -779,6 +860,7 @@ def _db_snapshot() -> dict[str, Any]:
     }
 
 
+# 查询最近任务列表（可按状态过滤）
 def _task_list(status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
     from app.database.postgres.connection import session_scope
     from app.database.postgres.models import AgentRun
@@ -809,6 +891,7 @@ def _task_list(status: str | None = None, limit: int = 20) -> list[dict[str, Any
         return items
 
 
+# 在线程池中执行同步函数，带超时与异常兜底
 async def _run_sync(
     func: Callable[..., Any], *args: Any, timeout: float = 3.0, default: Any = None
 ) -> Any:
@@ -820,7 +903,9 @@ async def _run_sync(
         return default
 
 
+# 异步并发探测所有依赖的异步健康检查
 async def _health() -> list[dict[str, Any]]:
+    # 单个依赖的异步探测（带超时）
     async def probe(name: str, func: Callable[[], Any], timeout: float = 2.5) -> dict[str, Any]:
         try:
             result = await asyncio.wait_for(asyncio.to_thread(func), timeout)
@@ -834,6 +919,7 @@ async def _health() -> list[dict[str, Any]]:
             healthy, detail = False, f"{type(exc).__name__}: {exc}"
         return {"name": name, "healthy": healthy, "detail": detail[:300]}
 
+    # 各依赖的探测函数
     def _postgres() -> Any:
         from app.database.postgres.connection import check_database
 
@@ -853,6 +939,7 @@ async def _health() -> list[dict[str, Any]]:
     return list(await asyncio.gather(*probes))
 
 
+# 平台总览监控（异步版本）
 async def monitor_overview() -> dict[str, Any]:
     snapshot_task = asyncio.create_task(_run_sync(_db_snapshot, timeout=3.0, default={}))
     components = await _health()
@@ -862,6 +949,7 @@ async def monitor_overview() -> dict[str, Any]:
     recent_tasks = (snapshot or {}).get("recent_tasks") or []
     tools = list_tools()
     scheduler = _component("scheduler")
+    # 优先读取调度器快照，其次回退到运行时快照
     runtime_manager = _resolve(_HARNESS["runtime"], "task_scheduler") or _resolve(
         _HARNESS["runtime"], "agent_runtime"
     )
@@ -884,6 +972,7 @@ async def monitor_overview() -> dict[str, Any]:
     }
 
 
+# 任务监控（异步版本）
 async def monitor_tasks(status: str | None = None, limit: int = 20) -> dict[str, Any]:
     snapshot_task = asyncio.create_task(_run_sync(_db_snapshot, timeout=3.0, default={}))
     items_task = asyncio.create_task(
@@ -901,6 +990,7 @@ async def monitor_tasks(status: str | None = None, limit: int = 20) -> dict[str,
     return {"stats": tasks, "scheduler": scheduler, "items": items or []}
 
 
+# 工具监控：列表与指标
 def monitor_tools() -> dict[str, Any]:
     tools = list_tools()
     metrics_data: dict[str, Any] = {}
@@ -917,6 +1007,7 @@ def monitor_tools() -> dict[str, Any]:
     }
 
 
+# 事件监控：按类型过滤最近事件
 def monitor_events(event_type: str | None = None, limit: int = 50) -> dict[str, Any]:
     items = recent_events(limit=limit)
     if event_type:
@@ -928,11 +1019,13 @@ def monitor_events(event_type: str | None = None, limit: int = 50) -> dict[str, 
     }
 
 
+# 读取文件末尾若干行（按块读取大文件尾部）
 def _tail_lines(path: Path, limit: int, block_size: int = 512 * 1024) -> list[str]:
     if not path.exists():
         return []
     try:
         with path.open("rb") as handle:
+            # 定位到文件末尾前 block_size 字节处
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             handle.seek(max(size - block_size, 0))
@@ -943,6 +1036,7 @@ def _tail_lines(path: Path, limit: int, block_size: int = 512 * 1024) -> list[st
         return []
 
 
+# 日志监控：读取 app.log 并可选按级别过滤
 def monitor_logs(level: str | None = None, limit: int = 200) -> dict[str, Any]:
     log_dir = Path(settings.log_dir)
     if not log_dir.is_absolute():
@@ -960,6 +1054,7 @@ def monitor_logs(level: str | None = None, limit: int = 200) -> dict[str, Any]:
     }
 
 
+# 性能指标监控
 def monitor_metrics() -> dict[str, Any]:
     metrics = _resolve(("app.monitor.metrics", "app.monitor"), "metrics")
     if metrics is not None and hasattr(metrics, "snapshot"):
@@ -982,6 +1077,7 @@ def monitor_metrics() -> dict[str, Any]:
     return snapshot
 
 
+# 把事件格式化为 SSE 数据帧
 def build_sse_payload(event: dict[str, Any]) -> str:
     """格式化事件为 SSE 数据帧。"""
     normalized = normalize_event(event)

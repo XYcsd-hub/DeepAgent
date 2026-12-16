@@ -2,6 +2,28 @@
 
 数据库优先查询 customers + customer_memberships + orders；
 数据库不可用或查不到时回退 ``demo_data`` 演示数据。
+用于客服在对话中了解客户背景（会员、累计消费、最近订单）。
+
+核心流程：
+1. 参数与权限校验（@tool / get_customer_info）
+校验查询条件
+装饰器声明 customer:read 权限与低风险，参数支持 customer_id、phone、keyword。
+至少提供一个条件，否则返回 found=False 的提示。
+
+2. 数据库查询（session_scope / get_customer_info）
+读取客户、会员与订单
+按客户ID、手机号或关键词构造查询，读取 customers 记录。
+同时查询 customer_memberships 与 orders 汇总累计实付金额，并取最近 5 笔订单摘要。
+
+3. 演示数据回退（demo_data.find_customer / demo_data.customer_to_dict）
+数据库异常时降级
+数据库异常或客户不存在时调用 demo_data.find_customer 按条件查找演示客户。
+组装会员信息与最近订单，标注 source 为 demo。
+
+4. 返回标准结果（get_customer_info）
+统一输出字典
+返回包含 customer_id、客户基本资料、membership、recent_orders、found 与 source 的字典。
+所有金额与时间经 demo_data.money / iso 规范化，保证可 JSON 序列化。
 """
 
 from __future__ import annotations
@@ -19,6 +41,7 @@ from app.tools import demo_data
 logger = logging.getLogger(__name__)
 
 
+# 查询客户资料工具
 @tool(
     name="get_customer_info",
     description=(
@@ -43,7 +66,15 @@ def get_customer_info(
     phone: str | None = None,
     keyword: str | None = None,
 ) -> dict[str, Any]:
-    """查询客户资料，返回 dict。"""
+    """查询客户资料，返回 dict。
+
+    参数：
+        customer_id：客户ID（可选）。
+        phone：客户手机号（可选）。
+        keyword：客户姓名/客户编号关键词（可选）。
+    返回包含客户基本信息、会员信息、最近订单与数据来源的字典。
+    """
+    # 三种查询条件至少提供一个，否则直接提示
     if customer_id is None and not phone and not keyword:
         return {
             "found": False,
@@ -52,6 +83,7 @@ def get_customer_info(
         }
     try:
         with session_scope() as session:
+            # 按客户ID、手机号或关键词构造查询语句
             stmt = select(Customer)
             if customer_id is not None:
                 stmt = stmt.where(Customer.id == int(customer_id))
@@ -70,6 +102,7 @@ def get_customer_info(
             if customer is None:
                 raise LookupError("客户不存在")
 
+            # 查询会员记录与累计实付金额
             membership = session.execute(
                 select(CustomerMembership).where(
                     CustomerMembership.customer_id == customer.id
@@ -88,6 +121,7 @@ def get_customer_info(
                 membership=membership,
                 total_spent=total_spent,
             )
+            # 取最近 5 笔订单摘要
             orders = (
                 session.execute(
                     select(Order)
@@ -114,6 +148,7 @@ def get_customer_info(
     except Exception as exc:  # noqa: BLE001 - 无数据库时降级演示数据
         logger.warning("get_customer_info 查询数据库失败，使用演示数据: %s", exc)
 
+    # 数据库不可用或未找到时回退演示数据
     customer = demo_data.find_customer(
         customer_id=customer_id, phone=phone, keyword=keyword
     )

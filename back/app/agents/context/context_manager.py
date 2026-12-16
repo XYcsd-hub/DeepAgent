@@ -1,4 +1,31 @@
-"""上下文管理：组装 LLM messages（系统提示 + 记忆 + 最近历史 + 工具结果 + 当前问题）。"""
+"""
+ContextManager（上下文管理器），它是 Deep Agent 中负责组装 LLM 输入上下文的核心模块。
+
+它的核心作用是：从记忆管理器获取历史对话和长期记忆，调用上下文压缩器整理历史消息，再结合系统提示词、技能指令、工具执行结果和用户当前问题，
+
+最终组装成 LLM 所需的 messages 列表。你可以把它理解为 Agent 的一个上下文组装中心。
+
+核心流程：
+1. 收集共享上下文（build_context）
+汇总历史与记忆
+调用 get_history 获取会话历史（或使用传入 history），从 memory_manager.build_context 读取记忆，经 compressor 压缩与拼装后返回 recent_messages、history_summary、memory_text、profile 等字段。
+
+2. 读取会话历史（get_history）
+加载短期记忆
+调用 memory_manager.get_short_term(session_id)，异常时记录告警并返回空列表。
+
+3. 组装 LLM 消息（build_messages）
+构建 messages 列表
+按序拼接系统提示词、自定义指令、客服提示词、匹配技能、会话记忆与早期摘要作为 system 消息，再追加最近历史消息、格式化的工具结果和当前用户问题。
+
+4. 构造回答消息（build_answer_messages）
+带校验提示的最终回答
+当 reflection.valid 为 False 时将 issues 拼成额外系统约束，交给 build_messages 提醒模型说明信息缺口。
+
+5. 格式化工具结果（format_tool_results / summarize_tool_results）
+压缩工具输出
+把 tool_calls 精简为 tool/success/data/error 后序列化为 JSON 并按 limit 截断，或生成中文要点摘要供兜底回答使用。
+"""
 
 from __future__ import annotations
 
@@ -12,7 +39,6 @@ from app.agents.prompts.system_prompt import build_system_prompt
 from app.harness.memory_manager.memory_manager import memory_manager
 
 logger = logging.getLogger(__name__)
-
 
 class ContextManager:
     """Agent 上下文组装器。"""
@@ -52,6 +78,7 @@ class ContextManager:
             "emit": None,
         }
 
+    # ------------------------------------------------------------------ 获取历史
     def get_history(self, session_id: str) -> list[dict[str, Any]]:
         """从短期记忆读取会话历史。"""
         try:
@@ -114,6 +141,7 @@ class ContextManager:
         messages.append({"role": "user", "content": query})
         return messages
 
+    # ------------------------------------------------------------------ 回答消息
     def build_answer_messages(
         self,
         query: str,
@@ -157,6 +185,7 @@ class ContextManager:
             text = text[:limit] + "…（结果已截断）"
         return text
 
+    # ------------------------------------------------------------------ 工具结果摘要
     @staticmethod
     def summarize_tool_results(tool_calls: list[dict[str, Any]], limit: int = 1200) -> str:
         """生成工具结果的中文要点（供兜底回答使用）。"""

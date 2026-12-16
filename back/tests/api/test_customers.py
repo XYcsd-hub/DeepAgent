@@ -1,4 +1,25 @@
-"""客户管理接口测试（customers + customer_memberships）。"""
+"""客户管理接口测试（customers + customer_memberships）。
+
+核心流程：
+1. 客户与会员 CRUD（test_customer_crud_with_membership）
+验证创建查询更新删除
+使用 _payload 生成唯一客户并通过 POST /api/v1/customers 创建，断言 201 及 membership 字段，随后按关键字列表、查询详情、PUT 更新名称与积分、DELETE 删除。
+
+2. 会员等级筛选（test_customer_membership_filter）
+验证过滤条件
+分别创建 silver 与 platinum 客户，携带 membership_level=platinum 与 keyword 查询列表，断言 total=1 且命中 platinum 客户，最后清理数据。
+
+3. 重复客户编号（test_duplicate_customer_no）
+验证唯一约束
+用相同载荷连续两次创建客户，断言首次 201、第二次 409，并删除已创建客户。
+
+4. 客户数据隔离（test_customer_data_isolation）
+验证跨账号访问控制
+注册两个客户账号并通过 customer_for_user 绑定档案，以 A 的 token 查询列表断言只看到自己，访问 B 详情与创建客户均返回 403，最后清理客户。
+
+5. 历史账号档案补绑（test_backfill_customer_profiles_for_unbound_account）
+验证补绑脚本可重复执行
+创建未绑定档案的 customer 账号并登录，确认访问订单列表 403，运行 scripts.backfill_customer_profiles.run_backfill 后该账号可查询客户列表且订单接口 200，再次运行不再重复绑定。"""
 
 from __future__ import annotations
 
@@ -109,7 +130,9 @@ def test_duplicate_customer_no(client: TestClient, auth_headers: dict) -> None:
     )
 
 
-def test_customer_data_isolation(client: TestClient, auth_headers: dict) -> None:
+def test_customer_data_isolation(
+    client: TestClient, auth_headers: dict, customer_for_user
+) -> None:
     suffix = uuid.uuid4().hex[:8]
 
     def register(name: str) -> tuple[int, str]:
@@ -128,20 +151,10 @@ def test_customer_data_isolation(client: TestClient, auth_headers: dict) -> None
     user_a, token_a = register("a")
     user_b, _ = register("b")
 
-    customer_a = client.post(
-        "/api/v1/customers",
-        headers=auth_headers,
-        json=_payload(f"{suffix}a", account_user_id=user_a),
-    )
-    customer_b = client.post(
-        "/api/v1/customers",
-        headers=auth_headers,
-        json=_payload(f"{suffix}b", account_user_id=user_b),
-    )
-    assert customer_a.status_code == 201, customer_a.text
-    assert customer_b.status_code == 201, customer_b.text
-    id_a = customer_a.json()["data"]["id"]
-    id_b = customer_b.json()["data"]["id"]
+    customer_a = customer_for_user(user_a)
+    customer_b = customer_for_user(user_b)
+    id_a = customer_a["id"]
+    id_b = customer_b["id"]
 
     headers_a = {"Authorization": f"Bearer {token_a}"}
     listing = client.get("/api/v1/customers", headers=headers_a)
@@ -161,3 +174,48 @@ def test_customer_data_isolation(client: TestClient, auth_headers: dict) -> None
 
     for customer_id in (id_a, id_b):
         client.delete(f"/api/v1/customers/{customer_id}", headers=auth_headers)
+
+
+def test_backfill_customer_profiles_for_unbound_account(
+    client: TestClient, auth_headers: dict
+) -> None:
+    """补绑脚本应为 customer 角色且未绑定的历史账号创建档案，且可重复执行。"""
+    from scripts.backfill_customer_profiles import run_backfill
+
+    suffix = uuid.uuid4().hex[:8]
+    username = f"legacycust_{suffix}"
+    password = "customer123"
+    created = client.post(
+        "/api/v1/users",
+        headers=auth_headers,
+        json={
+            "username": username,
+            "email": f"{username}@example.com",
+            "password": password,
+            "user_type": "customer",
+            "role_codes": ["customer"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    user_id = created.json()["data"]["id"]
+
+    login = client.post(
+        "/api/v1/auth/login", json={"username": username, "password": password}
+    )
+    assert login.status_code == 200, login.text
+    headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+    assert client.get("/api/v1/orders", headers=headers).status_code == 403
+
+    results = run_backfill()
+    assert any(item["user_id"] == user_id for item in results)
+
+    listing = client.get("/api/v1/customers", headers=headers)
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["data"]["total"] == 1
+    profile = listing.json()["data"]["items"][0]
+    assert profile["account_user_id"] == user_id
+    assert profile["customer_name"] == username
+    assert client.get("/api/v1/orders", headers=headers).status_code == 200
+
+    again = run_backfill()
+    assert all(item["user_id"] != user_id for item in again)

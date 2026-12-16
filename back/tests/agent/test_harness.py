@@ -1,4 +1,25 @@
-"""Harness 核心组件测试：工具/事件/状态/记忆。"""
+"""Harness 核心组件测试：工具/事件/状态/记忆。
+
+核心流程：
+1. 工具注册表加载（test_tool_registry_loaded）
+验证内置工具注册
+导入 app.tools 后通过 tool_manager.list_tools("admin") 获取工具列表，断言数量至少 19 且包含 get_order、get_tracking_info、create_ticket。
+
+2. 工具权限与执行（test_tool_permission_denied_for_customer / test_tool_execute / test_tool_unknown）
+校验工具执行权限与错误处理
+以 customer 角色执行 cancel_order 断言权限拒绝，以 admin 执行 get_order 断言成功返回数据，再执行不存在的工具断言 success 为 False。
+
+3. 事件总线发布（test_event_bus_publish_and_history）
+验证事件记录
+通过 event_bus.publish 发布 test.event 并指定 correlation_id，断言返回事件类型正确，再按 correlation_id 查询历史断言包含该载荷。
+
+4. 状态与检查点（test_state_and_checkpoint）
+验证状态保存与恢复
+通过 state_manager.create 创建状态，update 修改步骤后 save_checkpoint，断言 checkpoint_id 存在且 restore 能恢复该检查点。
+
+5. 短期记忆（test_short_term_memory）
+验证消息记忆与上下文构建
+向 memory_manager 添加 user/assistant 消息，断言 get_short_term 返回至少两条，并断言 build_context 结果包含 short_term。"""
 
 from __future__ import annotations
 

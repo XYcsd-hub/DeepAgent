@@ -1,4 +1,29 @@
-"""跨模块 E2E：客户 → 订单 → 物流 → 退款 → 投诉 → 工单 → 知识库 → 对话。"""
+"""跨模块 E2E：客户 → 订单 → 物流 → 退款 → 投诉 → 工单 → 知识库 → 对话。
+
+核心流程：
+1. 搭建业务数据（test_full_business_flow）
+创建客户订单物流
+使用唯一后缀经接口创建客户与已支付订单，并通过 LogisticsService.create_logistics 创建在途物流记录。
+
+2. 物流追踪与智能对话（test_full_business_flow）
+验证查询聚合
+GET /api/v1/logistics/track/{logistics_no} 断言 order_id 匹配，POST /api/v1/chat/completions 询问订单状态断言返回 answer。
+
+3. 退款申请与审批（test_full_business_flow）
+跑通退款流程
+调用 /refunds/eligibility 断言 eligible 为 True，创建退款断言 pending，再调用 approve 断言退款状态为 approved。
+
+4. 投诉处理与工单闭环（test_full_business_flow）
+跑通售后工单
+创建投诉并调用 analyze 断言有建议，handle 标记 resolved；再创建关联投诉的工单，依次 assign、status=in_progress、close 断言最终 closed。
+
+5. 知识库维护（test_full_business_flow）
+验证知识入库更新删除
+POST /knowledge/documents/text 入库文档，调用 /knowledge/search 断言命中，PUT 更新内容断言 version=2，最后 DELETE 删除。
+
+6. 客户历史汇总（test_full_business_flow）
+验证全链路数据归档
+GET /api/v1/customers/{id}/history，断言返回的 orders、refunds、complaints、tickets 均非空。"""
 
 from __future__ import annotations
 

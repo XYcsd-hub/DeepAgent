@@ -1,6 +1,30 @@
-"""工具：检查退款资格（只读）。
+"""工具：检查退款资格（只读，需权限 refund:read）。
 
 根据订单状态、签收时间与售后政策判断是否可退款，给出建议金额与办理路径。
+优先查询数据库 orders + logistics 表，数据库不可用或查不到时回退 ``demo_data``
+演示数据。支持订单号或客户ID（查最近订单）；输入可选退款原因与期望金额，
+输出是否可退、原因说明、建议退款金额与下一步操作。
+
+核心流程：
+1. 参数校验（check_refund_eligibility）
+确认查询条件
+校验 order_no 与 customer_id 至少提供一个，否则返回 eligible=False 及提示信息。
+
+2. 数据库查询（session_scope / Order / Logistics）
+读取订单与签收时间
+由 ToolManager 校验 refund:read 权限后，按客户范围与订单号查询订单及物流记录，获取订单状态、实付金额与签收时间。
+
+3. 资格评估（_evaluate_order）
+判断是否可退
+结合订单状态、7 天无理由退货期、质量问题例外与期望金额计算 eligible、reasons、suggested_amount 及 next_steps。
+
+4. 演示数据回退（demo_data.find_order / LOGISTICS）
+降级判断
+数据库不可用或未找到订单时从 demo_data 匹配订单与签收时间，并复用 _evaluate_order 计算资格。
+
+5. 标准结果返回（check_refund_eligibility）
+输出判断结果
+返回包含 eligible、reasons、suggested_amount、order_status、days_since_delivery、policy 与 source 的字典。
 """
 
 from __future__ import annotations
@@ -22,6 +46,7 @@ logger = logging.getLogger(__name__)
 RETURN_WINDOW_DAYS = 7
 
 
+# 检查退款资格工具
 @tool(
     name="check_refund_eligibility",
     description=(
@@ -48,7 +73,16 @@ def check_refund_eligibility(
     reason: str | None = None,
     amount: float | None = None,
 ) -> dict[str, Any]:
-    """判断退款资格，返回 eligible / reasons / suggested_amount。"""
+    """判断退款资格，返回 eligible / reasons / suggested_amount。
+
+    参数：
+        order_no：订单号（可选，与客户ID至少提供一个）。
+        customer_id：客户ID（可选，未提供订单号时查询最近订单）。
+        reason：退款原因（可选，例如 质量问题 / 不想要了 / 物流破损）。
+        amount：期望退款金额（可选，缺省按实付金额判断）。
+    返回是否可退、原因说明、建议金额与下一步操作。
+    """
+    # 订单号与客户ID至少提供一个，否则直接提示
     if not order_no and customer_id is None:
         return {
             "eligible": False,
@@ -57,6 +91,7 @@ def check_refund_eligibility(
         }
 
     try:
+        # 优先通过数据库查询订单与物流签收时间
         with session_scope() as session:
             stmt = select(Order)
             if customer_id is not None:
@@ -66,6 +101,7 @@ def check_refund_eligibility(
             order = session.execute(stmt.order_by(Order.id.desc())).scalars().first()
             if order is None:
                 raise LookupError("订单不存在")
+            # 查询订单对应的物流记录，用于获取签收时间
             logistics = (
                 session.execute(
                     select(Logistics).where(Logistics.order_id == order.id)
@@ -73,6 +109,7 @@ def check_refund_eligibility(
                 .scalars()
                 .first()
             )
+            # 调用统一判断逻辑评估退款资格
             result = _evaluate_order(
                 order_no=order.order_no,
                 status=order.order_status,
@@ -87,6 +124,7 @@ def check_refund_eligibility(
         if not isinstance(exc, LookupError):
             logger.warning("check_refund_eligibility 查询数据库失败，回退演示数据: %s", exc)
 
+    # 数据库不可用或未找到时回退演示数据
     order = demo_data.find_order(order_no=order_no, customer_id=customer_id)
     if order is None:
         return {
@@ -94,6 +132,7 @@ def check_refund_eligibility(
             "message": "未找到对应的订单，无法判断退款资格。",
             "source": "demo",
         }
+    # 从演示物流数据中查找对应订单的签收时间
     logistics = next(
         (item for item in demo_data.LOGISTICS if item["order_no"] == order["order_no"]),
         None,
@@ -111,6 +150,7 @@ def check_refund_eligibility(
     return result
 
 
+# 退款资格核心判断：综合订单状态、签收天数与退款原因
 def _evaluate_order(
     *,
     order_no: str,
@@ -120,9 +160,20 @@ def _evaluate_order(
     reason: str | None,
     amount: float | None,
 ) -> dict[str, Any]:
-    """退款资格核心判断逻辑（数据库与演示数据共用）。"""
+    """退款资格核心判断逻辑（数据库与演示数据共用）。
+
+    参数：
+        order_no：订单号。
+        status：订单状态。
+        payable_amount：订单实付金额。
+        delivered_at：签收时间（可能为空）。
+        reason：退款原因（可选）。
+        amount：期望退款金额（可选）。
+    返回包含是否可退、原因列表、建议金额与下一步操作的字典。
+    """
     reasons: list[str] = []
     days_since_delivery: int | None = None
+    # 计算距签收已过去的天数，时间解析失败时视为未知
     if delivered_at:
         try:
             delivered_dt = (
@@ -136,6 +187,7 @@ def _evaluate_order(
         except (TypeError, ValueError):
             days_since_delivery = None
 
+    # 按订单状态判断是否可退款
     eligible = False
     if status == "pending_payment":
         reasons.append("订单尚未支付，无需退款，可直接取消订单")
@@ -143,6 +195,7 @@ def _evaluate_order(
         eligible = True
         reasons.append("订单未签收，可取消订单或拒收后全额退款")
     elif status == "delivered":
+        # 已签收：按 7 天无理由政策判断，缺少签收时间时从宽受理
         if days_since_delivery is None:
             eligible = True
             reasons.append("订单已签收，未查询到签收时间，按 7 天无理由政策受理")
@@ -169,15 +222,18 @@ def _evaluate_order(
     else:
         reasons.append(f"订单状态为 {status}，暂不支持退款")
 
+    # 质量问题不受 7 天时限限制（已取消/已退款/退款中的订单除外）
     if reason and any(word in reason for word in ("质量", "破损", "损坏", "错发", "少件")):
         if status not in {"cancelled", "refunded", "refunding"}:
             eligible = True
             reasons.append("质量问题不受 7 天限制，可申请售后处理")
 
+    # 建议退款金额不超过实付金额，不可退时为 0
     suggested = payable_amount if amount is None else min(float(amount), payable_amount)
     if not eligible:
         suggested = 0.0
 
+    # 返回完整判断结果与后续操作建议
     return {
         "order_no": order_no,
         "eligible": eligible,

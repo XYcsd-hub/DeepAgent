@@ -1,4 +1,21 @@
-"""知识库接口测试（knowledge_documents / knowledge_chunks）。"""
+"""知识库接口测试（knowledge_documents / knowledge_chunks）。
+
+核心流程：
+1. 文本入库与删除（test_ingest_list_search_delete）
+验证知识文档生命周期
+POST /knowledge/documents/text 入库唯一标题文档，断言 success、db_persisted、document_id 与 chunk_count；再查询文档列表与统计、执行搜索，最后 DELETE 文档并断言统计数量减一。
+
+2. 更新重建索引（test_update_document_rebuilds_index）
+验证版本与检索更新
+入库旧内容文档后 PUT /knowledge/documents/{id} 更新标题、内容与分类，断言 version=2 且 chunk_count≥1，列表与搜索命中新内容，并验证空更新 422 与不存在文档 404。
+
+3. 上传安全校验（test_upload_rejects_invalid_extension / test_upload_sanitizes_path_traversal_filename / test_upload_rejects_oversize_file）
+验证文件上传防护
+上传 .exe 断言 422，上传带 ../../ 路径的文件断言 200 且返回 path 不含 ..，上传超过 20MB 文件断言 422。
+
+4. 客户读写权限（test_customer_can_read_but_not_write）
+验证知识库 RBAC
+注册 customer 账号，GET 文档列表与 POST 搜索均 200，而 POST 入库、DELETE 与 PUT 更新均 403。"""
 
 from __future__ import annotations
 

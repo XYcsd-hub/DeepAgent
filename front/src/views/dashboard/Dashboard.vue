@@ -4,7 +4,7 @@
       <div>
         <h2 class="page__title">工作台</h2>
         <p class="page__desc">
-          {{ greeting }}，这里是今日业务概览与 Agent 运行状态（数据来自实时接口）。
+          {{ greeting }}，这里是今日业务概览{{ isStaff ? '与 Agent 运行状态' : '' }}（数据来自实时接口）。
         </p>
       </div>
       <div class="page__actions">
@@ -35,11 +35,12 @@
         </div>
         <div class="stat-card__value">{{ formatNumber(stats.pendingRefunds) }}</div>
         <div class="stat-card__hint">
-          <router-link to="/permission/approvals">前往审批中心 →</router-link>
+          <router-link v-if="isStaff" to="/permission/approvals">前往审批中心 →</router-link>
+          <router-link v-else to="/refunds">查看我的退款 →</router-link>
         </div>
       </div>
 
-      <div class="stat-card stat-card--success">
+      <div v-if="isStaff" class="stat-card stat-card--success">
         <div class="stat-card__top">
           <span class="stat-card__label">运行中任务</span>
           <span class="stat-card__icon"><el-icon><VideoPlay /></el-icon></span>
@@ -48,7 +49,7 @@
         <div class="stat-card__hint">排队 {{ stats.pendingTasks }} 个</div>
       </div>
 
-      <div class="stat-card">
+      <div v-if="isStaff" class="stat-card">
         <div class="stat-card__top">
           <span class="stat-card__label">在线 Agent</span>
           <span class="stat-card__icon"><el-icon><Cpu /></el-icon></span>
@@ -150,7 +151,7 @@
       </div>
       <div class="card__body quick-links">
         <button
-          v-for="link in QUICK_LINKS"
+          v-for="link in quickLinks"
           :key="link.path"
           class="quick-link"
           @click="router.push(link.path)"
@@ -173,6 +174,7 @@ import * as refundApi from '@/api/refund'
 import * as taskApi from '@/api/task'
 import * as agentApi from '@/api/agent'
 import * as monitorApi from '@/api/monitor'
+import { usePermission } from '@/composables/usePermission'
 import { TICKET_STATUS } from '@/utils/constants'
 import {
   formatDateTime,
@@ -183,6 +185,7 @@ import {
 } from '@/utils/format'
 
 const router = useRouter()
+const { roles, isStaff } = usePermission()
 
 const QUICK_LINKS = [
   { title: '智能客服会话', path: '/chat', icon: 'ChatDotRound' },
@@ -192,6 +195,15 @@ const QUICK_LINKS = [
   { title: '知识库文档', path: '/knowledge/documents', icon: 'Document' },
   { title: '事件追踪', path: '/monitor/events', icon: 'Connection' }
 ]
+
+/** 仅展示当前角色可访问的快捷入口（依据路由 meta.roles） */
+const quickLinks = computed(() =>
+  QUICK_LINKS.filter((link) => {
+    const required = router.resolve(link.path).meta?.roles
+    if (!Array.isArray(required) || !required.length) return true
+    return required.some((item) => roles.value.includes(item))
+  })
+)
 
 const loading = ref(false)
 const stats = reactive({
@@ -277,57 +289,65 @@ const openTicketStatuses = Object.entries(TICKET_STATUS)
 async function loadAll() {
   loading.value = true
   try {
-    const results = await Promise.allSettled([
-      ticketApi.getTicketStats(),
-      refundApi.listRefunds({ status: 'pending', page: 1, page_size: 1 }),
-      taskApi.getTaskStats(),
-      agentApi.listAgents({ page: 1, page_size: 100 }),
-      ticketApi.listTickets({ page: 1, page_size: 6 }),
-      ticketApi.listTickets({ page: 1, page_size: 100 }),
-      monitorApi.getHealthReady()
-    ])
-
-    const [ticketStatsRes, refundRes, taskStatsRes, agentRes, recentRes, ticketsRes, healthRes] = results
+    const requests = {
+      ticketStats: ticketApi.getTicketStats(),
+      refunds: refundApi.listRefunds({ status: 'pending', page: 1, page_size: 1 }),
+      recentTickets: ticketApi.listTickets({ page: 1, page_size: 6 }),
+      allTickets: ticketApi.listTickets({ page: 1, page_size: 100 }),
+      health: monitorApi.getHealthReady()
+    }
+    // 员工专属接口：customer 角色不请求，避免无权限 403 提示
+    if (isStaff.value) {
+      requests.taskStats = taskApi.getTaskStats()
+      requests.agents = agentApi.listAgents({ page: 1, page_size: 100 })
+    }
+    const entries = Object.entries(requests)
+    const settled = await Promise.allSettled(entries.map(([, request]) => request))
+    const results = Object.fromEntries(
+      entries.map(([key], index) => [key, settled[index]])
+    )
+    const valueOf = (key) =>
+      results[key]?.status === 'fulfilled' ? results[key].value : null
 
     // 工单统计（后端 TicketStatsOut：total/by_status/today_created/open_count/...）
-    if (ticketStatsRes.status === 'fulfilled') {
-      ticketStats.value = ticketStatsRes.value || {}
-      const value = ticketStats.value
-      stats.todayTickets = Number(value.today_created ?? value.today ?? value.total ?? 0)
-      stats.openTickets = Number(value.open_count ?? value.open ?? 0)
+    const ticketStatsValue = valueOf('ticketStats')
+    if (ticketStatsValue) {
+      ticketStats.value = ticketStatsValue
+      stats.todayTickets = Number(
+        ticketStatsValue.today_created ?? ticketStatsValue.today ?? ticketStatsValue.total ?? 0
+      )
+      stats.openTickets = Number(ticketStatsValue.open_count ?? ticketStatsValue.open ?? 0)
     }
 
     // 待处理退款
-    if (refundRes.status === 'fulfilled') {
-      const data = refundRes.value
-      stats.pendingRefunds = Number(data?.total ?? pickItems(data).length ?? 0)
+    const refundsValue = valueOf('refunds')
+    if (refundsValue) {
+      stats.pendingRefunds = Number(refundsValue?.total ?? pickItems(refundsValue).length ?? 0)
     }
 
-    // 任务统计
-    if (taskStatsRes.status === 'fulfilled') {
-      const value = taskStatsRes.value || {}
-      stats.runningTasks = Number(value.running ?? value.running_tasks ?? 0)
-      stats.pendingTasks = Number(value.pending ?? value.pending_tasks ?? 0)
-    }
+    // 任务统计（仅员工）
+    const taskStatsValue = valueOf('taskStats') || {}
+    stats.runningTasks = Number(taskStatsValue.running ?? taskStatsValue.running_tasks ?? 0)
+    stats.pendingTasks = Number(taskStatsValue.pending ?? taskStatsValue.pending_tasks ?? 0)
 
-    // Agent 列表
-    if (agentRes.status === 'fulfilled') {
-      const agents = pickItems(agentRes.value)
+    // Agent 列表（仅员工）
+    const agentsValue = valueOf('agents')
+    if (agentsValue) {
+      const agents = pickItems(agentsValue)
       stats.totalAgents = agents.length
       stats.onlineAgents = agents.filter((item) => item.is_enabled !== false).length
     }
 
-    if (recentRes.status === 'fulfilled') {
-      recentTickets.value = pickItems(recentRes.value)
-    }
-    if (ticketsRes.status === 'fulfilled') {
-      allTickets.value = pickItems(ticketsRes.value)
-    }
+    const recentValue = valueOf('recentTickets')
+    if (recentValue) recentTickets.value = pickItems(recentValue)
+    const allValue = valueOf('allTickets')
+    if (allValue) allTickets.value = pickItems(allValue)
 
     // 健康检查
-    if (healthRes.status === 'fulfilled' && healthRes.value) {
-      health.value = healthRes.value
-      healthUpdatedAt.value = healthRes.value.timestamp || new Date().toISOString()
+    const healthValue = valueOf('health')
+    if (healthValue) {
+      health.value = healthValue
+      healthUpdatedAt.value = healthValue.timestamp || new Date().toISOString()
     } else {
       health.value = null
     }

@@ -1,4 +1,31 @@
-"""执行进度跟踪：记录每个计划步骤的状态、耗时与错误。"""
+"""
+ExecutionTracker（执行进度跟踪器），主要用于 Deep Agent 中跟踪任务计划的执行过程。
+
+它的核心作用是：记录 Agent 每个计划步骤的执行状态、开始时间、结束时间、耗时、错误信息和工具调用数量，并生成执行汇总，供前端展示任务执行进度。
+
+简单来说，它相当于 Agent 的一个任务执行监控器。
+
+核心流程：
+1. 初始化跟踪器（ExecutionTracker.__init__）
+准备记录容器
+保存 task_no、启动时间与 perf_counter 起点，初始化步骤记录字典、执行顺序列表与计时字典。
+
+2. 记录步骤开始（start_step）
+创建运行中记录
+从计划步骤读取编号、标题与 Agent，生成状态为 running 的 StepRecord，加入顺序列表并记录该步骤的性能计时。
+
+3. 记录步骤结束（finish_step）
+更新成功或失败状态
+把状态设为 success/failed，写入结束时间、错误信息与工具数量，并根据 perf_counter 差值计算耗时 duration_ms。
+
+4. 生成执行汇总（summary）
+输出整体统计
+按执行顺序汇总总数、成功、失败、运行中数量、总耗时及每个步骤的 to_dict 明细。
+
+5. 回填计划状态（plan_status / reset）
+同步展示与复用
+把跟踪状态与耗时写入 plan.public_steps() 的公开步骤，reset 则清空全部记录并重置计时起点。
+"""
 
 from __future__ import annotations
 
@@ -8,10 +35,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+# ------------------------------------------------------------------ 辅助函数
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# ------------------------------------------------------------------ 步骤记录
 @dataclass
 class StepRecord:
     """单个步骤的执行记录。"""
@@ -26,6 +55,7 @@ class StepRecord:
     error: str | None = None
     tool_count: int = 0
 
+    # ------------------------------------------------------------------ 转换为字典
     def to_dict(self) -> dict[str, Any]:
         return {
             "step": self.step,
@@ -39,10 +69,11 @@ class StepRecord:
             "tool_count": self.tool_count,
         }
 
-
+# ------------------------------------------------------------------ 执行进度跟踪器
 class ExecutionTracker:
     """执行进度跟踪器。"""
 
+    # ------------------------------------------------------------------ 初始化
     def __init__(self, task_no: str | None = None) -> None:
         self.task_no = task_no
         self.started_at = _now_iso()
@@ -68,6 +99,7 @@ class ExecutionTracker:
         self._perf[index] = time.perf_counter()
         return record
 
+    # ------------------------------------------------------------------ 步骤结束
     def finish_step(
         self,
         step: int,
@@ -88,10 +120,12 @@ class ExecutionTracker:
         self._records[int(step)] = record
         return record
 
+    # ------------------------------------------------------------------ 获取步骤记录
     def get(self, step: int) -> StepRecord | None:
         return self._records.get(int(step))
 
-    # ------------------------------------------------------------------ 汇总
+
+    # ------------------------------------------------------------------ 执行汇总
     def summary(self) -> dict[str, Any]:
         """执行汇总：总数、成功/失败数、总耗时与步骤明细。"""
         records = [self._records[index] for index in self._order if index in self._records]
@@ -108,6 +142,7 @@ class ExecutionTracker:
             "steps": [item.to_dict() for item in records],
         }
 
+    # ------------------------------------------------------------------ 计划状态
     def plan_status(self, plan: Any) -> list[dict[str, Any]]:
         """把跟踪结果回填到计划公开结构，供前端展示。"""
         public = plan.public_steps() if hasattr(plan, "public_steps") else []
@@ -118,6 +153,7 @@ class ExecutionTracker:
                 step["duration_ms"] = round(record.duration_ms, 2)
         return public
 
+    # ------------------------------------------------------------------ 重置
     def reset(self) -> None:
         """清空记录（同一 tracker 复用时）。"""
         self._records.clear()
